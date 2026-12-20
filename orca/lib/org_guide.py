@@ -9,6 +9,12 @@ ROLES = {
     "od": "O_Director。保留跨项目管理及完整 Orca 权限。先确认授权范围，详见 director。",
 }
 
+ME_FIELDS = ("仅解释 orca team me 的会话字段。version 是客户端 CLI 版本，不能据此推断桥版本。"
+             "verified 表示是否已取得原生客户端会话的核验证据。字段为空或缺失仅表示相应信息未取得，不猜版本。"
+             "不能因 verified 为 false、为空或缺失就判定登录失败、身份无效或职级失效。"
+             "verified=true 也不代表可恢复、可续单或有管理权。"
+             "职级和直属主管分别看 role 和 manager，操作权限以宿主桥实时核验为准。")
+
 WORKER = """执行者在本人容器操作。先用 orca team me 对照职级、主管、工作树和任务。manager 为空时如实说明没有登记的直属主管。权限不足时停在边界内，联系当前主管或 Owner。
 例如要写主仓 runs/，请主管派工时仅额外授予该目录读写。extraMounts 只表示额外挂载记录，职级变化不会卸载目录，不要试写探权。
 团队通知与普通消息用 orca team inbox --peek 预览，orca team inbox 实际领取。通知入队不代表已阅读。获准后可用 orca team send "$SID" "请确认范围" note-01 联系主管，SID 取当前会话清单。普通消息不能续单。"""
@@ -53,7 +59,7 @@ WORKTREE = f"""仅有权主管在本人容器操作。orca worktree list --json 
 独立建树要求 Owner 已配置建树根。MODULES 从清单选实体父树，名称和分支均须未占用。例如
 orca worktree create --name "校验器" --branch modules/check --display-name "2.5 校验器" --base-branch main --parent-worktree "$MODULES" --json
 Git 基点可选本地分支或已核实的完整提交 ID，与侧栏父节点、任务汇报关系相互独立。顶层用 --no-parent 替换父树参数，省略时可按分组规则路由。建树不启动 Agent。
-核对 verified、id、selector、path、branch、head、parentWorktreeId，记录 operation。整理用 orca worktree set --worktree "$TREE" --display-name "索引" 预览，核实后 orca worktree apply --plan "$PLAN" 和 orca worktree verify --plan "$PLAN"。
+建树回执的 verified 表示建树结果是否已核验。核对 id、selector、path、branch、head、parentWorktreeId，记录 operation。整理用 orca worktree set --worktree "$TREE" --display-name "索引" 预览，核实后 orca worktree apply --plan "$PLAN" 和 orca worktree verify --plan "$PLAN"。
 派工另查 orca team guide leader。已有树用 --worktree "$TREE"，current 用当前树，new-child 随派工新建子树。精准派工后用原回执核对
 {VERIFY}"""
 
@@ -113,6 +119,7 @@ def guide(row, topics):
     elif topic == "default":
         lines.extend([flow, "先用 orca team me 核对主管、工作树和任务，变动或恢复后重新核对。"
                       "用 orca team inbox --peek 预览团队通知。"])
+    lines.append(ME_FIELDS)
     if topic == "default":
         lines.append("按需查询 " + USAGE)
     else:
