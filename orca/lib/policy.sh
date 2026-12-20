@@ -12,6 +12,10 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
   COUNT_START=""
   WT_JSON=""
   WT_REPLAY=""
+  WT_TARGET=""
+  WT_RETRY=""
+  WT_SEND=""
+  WT_RUN=""
   if is_lead; then role=lead; fi
   if [ "$role" != "$LAST_ROLE" ]; then
     if [ "$role" = lead ]; then log "这个会话被任命为领导：可以派活（只能派给 ${LEAD_AGENTS}）"; else log "这个会话不再是领导"; fi
@@ -156,7 +160,11 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
         FINAL+=("$a" "$v") ;;
       id)
         ok_id "$v" || { DENY="$a 的值不像一个编号"; return; }
-        if [ "$a" = --retry-of ]; then has_retry=1; fi
+        if [ "$a" = --retry-of ]; then has_retry=1; WT_RETRY="$v"; fi
+        if [ "$sub" = send ] && [ "$a" = --run ]; then
+          [ -z "$WT_RUN" ] || { DENY="--run 不能重复"; return; }
+          WT_RUN="$v"
+        fi
         if [ "$a" = --retry-request ]; then WT_REPLAY=1; fi
         if [ "$a" = --dispatch ]; then
           # 归属核验和真实命令必须针对同一个派发，不能依赖 CLI 对重复参数的取舍。
@@ -166,11 +174,14 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
         FINAL+=("$a" "$v") ;;
       enum:*)
         in_list "$v" "${k#enum:}" || { DENY="$a 在这里只能是 ${k#enum:}"; return; }
-        if [ "$a" = --worktree ]; then
-          [ -z "$wt" ] || { DENY="--worktree 不能重复"; return; }
-          wt="$v"
-        fi
         FINAL+=("$a" "$v") ;;
+      worktree)
+        wt="$v"
+        case "$wt" in
+          current|new-child) FINAL+=(--worktree "$wt") ;;
+          identity:wt2:local:?*|?*::/*) WT_TARGET="$wt" ;; # 绝不加入 FINAL
+          *) DENY="--worktree 只接受 current、new-child、本仓完整 ID 或实例 selector"; return ;;
+        esac ;;
       num)
         case "$v" in
           ''|*[!0-9]*) DENY="$a 要是一个整数"; return ;;
@@ -208,10 +219,12 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
         has_agent=1
         FINAL+=("$a" "$v") ;;
       dispatch)
+        [ -z "$WT_SEND" ] || { DENY="--to 不能重复"; return; }
         case "$v" in
           dispatch:*) ok_id "${v#dispatch:}" || { DENY="$a 的值不对"; return; } ;;
           *) DENY="领导发信只能发给自己派出去的 worker：--to dispatch:<派发编号>。不带 --to 时发给派活给你的那一方"; return ;;
         esac
+        WT_SEND="${v#dispatch:}"
         FINAL+=("$a" "$v") ;;
       types)
         case "$v" in
@@ -241,12 +254,16 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
     [ -n "$OWN_DISPATCH" ] || { DENY="orchestration $sub 要用 --dispatch 指定是哪个 worker"; return; }
     OWN_SUB="$sub"   # handle() 在执行前向 Orca 核对归属（要跑 orca，不在这里做）
   fi
+  if [ -n "$WT_SEND" ]; then OWN_SUB=send; OWN_DISPATCH="$WT_SEND"; fi
 
   if [ "$sub" = worker-start ]; then   # 只有领导能走到这里
     [ -n "$has_agent" ] || { DENY="worker-start 要用 --agent 指定让谁干（${LEAD_AGENTS}）"; return; }
     [ -n "$source" ] || { DENY="派发需要 --task / --spec / --spec-file"; return; }
     if [ -n "$has_retry" ] && [ "$source" != --task ]; then
       DENY="--retry-of 需要指定 --task"; return
+    fi
+    if [ -n "$WT_TARGET" ] && { [ -n "$WT_NAME" ] || [ -n "$WT_REPLAY" ]; }; then
+      DENY="已有树不能带 --name 或 --retry-request。先查原派发及 worktree dispatch-verify"; return
     fi
     # 新建的工作区不跑仓库自带的 setup 脚本（Orca 会在宿主机上直接执行它）。现有工作区本来就不跑，也不收这个参数
     if [ "$wt" = new-child ]; then

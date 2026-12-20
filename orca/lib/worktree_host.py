@@ -1,4 +1,4 @@
-"""Orca 1.4.310 host adapter. Never use request data as a filesystem path or CLI fragment."""
+"""Local Orca host adapter. Never use request data as a filesystem path or CLI fragment."""
 import fcntl
 import hashlib
 import json
@@ -87,6 +87,7 @@ def git_member(common, path, branch, head):
         admin = Path(os.path.normpath(raw))
         require(admin.parent == common / "worktrees", "工作树不属于本仓")
         directory(admin)
+        require(not os.path.lexists(admin / "locked"), "Git 工作树已锁定")
         require(raw.resolve(strict=True) == admin, "工作树指针包含重定向")
         for name, expected in (("commondir", common), ("gitdir", dot)):
             raw = admin / git_line(admin / name)
@@ -107,7 +108,7 @@ def local_scope(source):
     scope = source["hostScope"]
     if isinstance(scope, str):
         scope = decode(scope.encode())
-    require(scope == {"kind": "local", "hostId": "local"}, "派发不是本地新树")
+    require(scope == {"kind": "local", "hostId": "local"}, "派发不属于本地环境")
 
 
 def snapshot(row):
@@ -192,7 +193,7 @@ class Host:
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise Refused("本仓正在整理，请先复核") from exc
+            raise Refused("本仓正在整理、建树或派发，请先复核") from exc
 
     def validate(self, row):
         require(row["repoId"] == self.repo and row["hostId"] == "local"
@@ -202,6 +203,7 @@ class Host:
                 and all(row.get(k) is None for k in ("crossStoreLineage", "crossStoreParent",
                                                       "connectionId", "wslDistro", "runtimeOwnerEnvironmentId"))
                 and not any(row.get(k) for k in ("isBare", "prunable", "removing", "removalRecorded",
+                                                  "isArchived", "isRemoving", "locked", "isLocked",
                                                   "taskFolderId", "ephemeralVmCheckoutMode")),
                 "拒绝跨仓、跨环境或不可验证的工作树")
         identity = row["identity"]
@@ -228,6 +230,9 @@ class Host:
         require(type(row["isMainWorktree"]) is bool
                 and row["isMainWorktree"] == (row["path"] == str(self.common.parent)))
         require(isinstance(row["branch"], str))
+        if row.get("git") is not None:
+            require(all(row["git"][k] == row[k] for k in ("path", "head", "branch", "isBare", "isMainWorktree")),
+                    "Git 记录和工作树信息不一致")
         return git_member(self.common, row["path"], row["branch"], row.get("head"))
 
     def refresh(self):
@@ -236,6 +241,7 @@ class Host:
                 and repo.get("kind", "git") == "git" and repo.get("connectionId") is None
                 and repo.get("executionHostId", "local") == "local" and not repo.get("wslDistro"),
                 "宿主仓库与终端不符")
+        self.repo_info = repo
         result = self.call("worktree", "list", "--repo", "id:" + self.repo, "--limit", "10000")
         rows = result["worktrees"]
         scope = result["hostScope"]
@@ -337,7 +343,8 @@ class Host:
                     and self.rows[parent]["instanceId"] == actual["lineage"]["parentWorktreeInstanceId"],
                     "无法验证父树")
         if not fresh:
-            require(snapshot(actual) == snapshot(row), "读取期间工作树已变更")
+            require(snapshot(actual) == snapshot(row) and actual.get("head") == row.get("head"),
+                    "读取期间工作树已变更")
             self.rows[key] = actual
             self.shown.add(key)
         return snapshot(actual)

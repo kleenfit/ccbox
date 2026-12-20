@@ -74,7 +74,7 @@ own_check() {   # $1 = 派发编号。0 = 它所在的 Run 由本终端协调；
         esac ;;
     esac
   fi
-  if [ -n "$OWN_TERM" ] && [ "$OWN_SUB" != worker-keep-open ]; then
+  if [ -n "$OWN_TERM" ] && [ "$OWN_SUB" != worker-keep-open ] && [ "$OWN_SUB" != send ]; then
     if OWN_PRE_IDS="$(docker_ids "$OWN_TERM")"; then OWN_PRE_OK=1; fi
   fi
   return 0
@@ -146,7 +146,7 @@ release_after_stop() {
     identity_changed) [ -z "$ids" ] && original_terminal_exited || return 1 ;;
     *) return 1 ;;
   esac
-  is_lead || return 1
+  check_binding supplement "$OWN_DISPATCH" && is_lead || return 1
   orca_json "$PRIV/release.json" orchestration worker-release --dispatch "$OWN_DISPATCH" --json --full
   [ "$RC" -eq 0 ] || return 1
   container_note "派发已停止，已追加一次 worker-release，正在核对终端和容器。"
@@ -284,7 +284,8 @@ confirm_worker_container() {
     container_note "复核未通过，无法确认终端归属与关闭状态，未主动停止容器。"
     return 0
   fi
-  if ! ids="$(docker_ids "$OWN_TERM")" || [ "$ids" != "$OWN_PRE_IDS" ] || ! is_lead; then
+  if ! check_binding fence "$OWN_DISPATCH" || ! ids="$(docker_ids "$OWN_TERM")" ||
+     [ "$ids" != "$OWN_PRE_IDS" ] || ! is_lead; then
     container_note "停止前无法确认唯一的原容器，未执行 docker stop。"
     return 0
   fi

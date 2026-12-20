@@ -1,4 +1,4 @@
-"""Leader-only grouping. Invoked with -ISB by worktrees.sh, never mounted inside a container."""
+"""Leader worktree operations. Invoked with -ISB by worktrees.sh on the host."""
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,10 @@ HEADER = "分组\t默认\t建议显示名\t工作树\t分支\t路径"
 FLAGS = {
     "list": set(),
     "show": {"--worktree"},
+    "create": {"--name", "--display-name", "--branch", "--base-branch", "--layout",
+               "--parent-worktree", "--no-parent", "--group"},
+    "create-verify": {"--operation"},
+    "dispatch-verify": {"--worktree", "--dispatch"},
     "route": {"--name", "--group"},
     "set": {"--worktree", "--display-name", "--comment", "--parent-worktree", "--no-parent", "--group"},
     "preview": {"--body-file"},
@@ -41,7 +45,7 @@ def parse(args):
                 require(flag == "--comment", "参数不能为空")
             opts[flag] = value
     require(len(opts.keys() & {"--parent-worktree", "--no-parent", "--group"}) <= 1, "父树选项冲突")
-    for flag in FLAGS[op] & {"--worktree", "--body-file", "--plan"}:
+    for flag in FLAGS[op] & {"--worktree", "--body-file", "--plan", "--operation", "--dispatch"}:
         require(flag in opts, "缺少 " + flag)
     return op, opts
 
@@ -86,7 +90,7 @@ def summary(row):
 def route(host, name, group):
     rules = groups(host)
     if name:
-        require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}", name), "工作树名称不合法")
+        require(re.fullmatch(r"\w[\w. -]{0,127}", name) and ".." not in name, "工作树名称不合法")
     if not group:
         matches = [k for k, r in rules.items() if any(name.startswith(p) for p in r["prefixes"])]
         require(len(matches) <= 1, "前缀匹配多个分类，请显式指定 --group")
@@ -317,6 +321,12 @@ def encode(value):
 
 
 def manage(host, op, opts):
+    if op in ("create", "create-verify"):
+        from worktree_create import create, verify
+        return create(host, opts) if op == "create" else verify(host, opts["--operation"])
+    if op == "dispatch-verify":
+        from worktree_dispatch import verify
+        return verify(host, opts["--worktree"], opts["--dispatch"])
     if op == "list":
         return dict(repoId=host.repo, configKey=host.key,
                     worktrees=[dict(summary(r), selector=selector(r), access="manageable",
@@ -340,7 +350,15 @@ def main():
     if mode == "manage":
         op, opts = parse(args)
     # Leave room in the shim's 150 s window for worker-start (default timeout 120 s).
-    host = Host(*sys.argv[1:6], timeout=100 if mode == "manage" else 13, lazy=mode == "prepare")
+    timeout = {"manage": 100, "dispatch": 140, "bound": 20}.get(mode, 13)
+    host = Host(*sys.argv[1:6], timeout=timeout, lazy=mode in ("prepare", "bound"))
+    if mode == "dispatch":
+        from worktree_dispatch import start
+        sys.exit(start(host, *args))
+    if mode == "bound":
+        from worktree_dispatch import bound
+        bound(host, *args)
+        return
     file = host.priv / "group-start"
     if mode == "prepare":
         choice = route(host, *args)
@@ -379,6 +397,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         print("ccbox:", str(exc) if isinstance(exc, Refused) else "无法确认本仓身份、配置或回执", file=sys.stderr)
         sys.exit(126)

@@ -18,6 +18,7 @@
 #   idjson   编号组成的 JSON 数组，例如 ["task_1","task_2"]
 #   agent    只能是允许派活的那几个 agent（LEAD_AGENTS）
 #   dispatch 只能是 dispatch:<派发编号>
+#   worktree current/new-child 用现有路径，其余仅作宿主清单查询键
 #   空       不允许
 flag_kind() {   # $1 子命令，$2 参数名
   case "$1 $2" in
@@ -150,6 +151,7 @@ reserve_start() {   # 只在真正调用 worker-start 前计一次，失败回�
   done
   LEAD_STARTS="$keep"
   [ "$n" -lt "$LEAD_MAX" ] || return 1
+  if [ "${1:-}" = check ]; then return 0; fi
   LEAD_STARTS="$LEAD_STARTS $now"
   return 0
 }
@@ -188,7 +190,7 @@ flag_kind_lead() {   # $1 子命令，$2 参数名。领导多出来的参数；
     "worker-start --keep-open") echo bool ;;
     "worker-start --agent") echo agent ;;
     "worker-start --model") echo model ;;
-    "worker-start --worktree") echo "enum:current,new-child" ;;
+    "worker-start --worktree") echo worktree ;;
     "worker-start --name") echo name ;;
     "worker-start --group") echo group ;;
 

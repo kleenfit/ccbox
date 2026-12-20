@@ -1,18 +1,36 @@
 # shellcheck shell=bash
 # 宿主专用。只有已经绑定本地交互终端的 Leader 才能进入。
 worktree_helper() {
-  local py=/usr/bin/python3 helper="$modules/worktrees.py"
+  local py=/usr/bin/python3 helper="$modules/worktrees.py" file
   if ! is_lead || [ -z "$SESSION_RUNTIME" ] || [ -z "$SESSION_INSTANCE" ] ||
      [ -z "$SESSION_TREE" ] || [ -z "${CCBOX_ORCA_COMMON:-}" ]; then
     echo "ccbox: 未核实 Leader 的本地终端或 Git 仓库" >&2
     return 126
   fi
-  if [ ! -x "$py" ] || [ ! -f "$helper" ] || [ -L "$helper" ] || [ -L "$modules" ] ||
-     [ ! -f "$modules/worktree_host.py" ] || [ -L "$modules/worktree_host.py" ]; then
-    echo "ccbox: 缺少受信任的工作树处理器或 /usr/bin/python3" >&2
-    return 126
-  fi
+  for file in "$helper" "$modules"/worktree_{host,create,dispatch}.py; do
+    if [ ! -x "$py" ] || [ ! -f "$file" ] || [ -L "$file" ] || [ -L "$modules" ]; then
+      echo "ccbox: 缺少受信任的工作树处理器或 /usr/bin/python3" >&2
+      return 126
+    fi
+  done
   "$py" -ISB -X utf8 "$helper" "$PRIV" "$PROJ" "$SESSION_RUNTIME" "$SESSION_INSTANCE" "$SESSION_TREE" "$@"
+}
+
+check_binding() {
+  # 同一仓库其他会话也检查持久记录，不能通过重启桥或换 Leader 绕过绑定。
+  local key file
+  if [ ! -f "$PRIV/targeted" ]; then
+    [ -n "${CCBOX_ORCA_COMMON:-}" ] && [ -d "$HOME/.config/ccbox/worktrees" ] || return 0
+    key="$(printf '%s' "$CCBOX_ORCA_COMMON" | /usr/bin/shasum -a 256)" || { OWN_WHY="无法定位派发记录"; return 1; }
+    file="$HOME/.config/ccbox/worktrees/${key%% *}/dispatches.json"
+    [ -e "$file" ] || [ -L "$file" ] || return 0
+  fi
+  local original=unknown
+  if [ "${OWN_PRE_OK:-0}" = 1 ]; then original="$OWN_PRE_IDS"; fi
+  if ! worktree_helper bound "$1" "$2" "$original" > /dev/null 2> "$PRIV/group-check"; then
+    OWN_WHY="工作树或派发身份未确认。$(head -c 500 "$PRIV/group-check")"
+    return 1
+  fi
 }
 
 prepare_group() {

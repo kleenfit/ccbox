@@ -1,0 +1,428 @@
+"""Place a supervised worker on a verified checkout, holding Host's repository lock."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+from worktree_host import (Refused, clean, decode, directory, git_line, local_scope, read,
+                           require, save, selector, token)
+from worktree_create import check_heads, head
+
+BUSY = "目标已占用。请原负责人审核并释放，等待终端及原容器退出，勿接管或重复派发"
+UNCERTAIN = ("派发可能已生效，禁止重派。先查 worker-list、worker-show 或 request-show；"
+             "用 worktree dispatch-verify --worktree <原实例> --dispatch <原派发> 复核")
+LABELS = {"claude": "", "codex": "codex", "antigravity": "agy", "cursor": "cursor"}
+INSPECT = ('{{.Id}}|{{.State.Running}}|{{.HostConfig.AutoRemove}}|{{.Config.Tty}}|'
+           '{{index .Config.Labels "ccbox"}}|{{index .Config.Labels "ccbox.orca.terminal"}}|'
+           '{{index .Config.Labels "ccbox.mode"}}|{{index .Config.Labels "ccbox.project"}}|'
+           '{{index .Config.Labels "ccbox.agent"}}')
+
+
+def registry(host):
+    path = host.store / "dispatches.json"
+    if not os.path.lexists(path):
+        require(not (host.priv / "targeted").exists(), "原派发记录丢失，需宿主复核")
+        return dict(repoId=host.repo, pending={}, workers={})
+    data = decode(read(path, 16 * 1024 * 1024))
+    require(data["repoId"] == host.repo, "派发记录不属于本仓")
+    return data
+
+
+def persist(host, data):
+    host.guard()
+    save(host.store / "dispatches.json", data)
+
+
+def target(host, key):
+    row = host.show(key)
+    require(key != host.tree, "本会话所在树请显式使用 current")
+    check_heads(host, None)
+    root = directory(Path(row["path"]))
+    branch = row["branch"]
+    require(head(host, branch) == host.rows[key]["head"], "工作树 HEAD 与本地分支不一致")
+    # Include hidden checkouts too. A Git --force checkout can otherwise defeat branch exclusion.
+    matches = 0
+    for admin in [host.common, *directory(host.common / "worktrees").iterdir()]:
+        if git_line(directory(admin) / "HEAD").casefold() == ("ref: " + branch).casefold():
+            require(not os.path.lexists(admin / "locked"), "目标 Git 工作树已锁定")
+            matches += 1
+    require(matches == 1, "一条分支必须只对应一棵工作树")
+    info = root.stat()
+    return dict(id=key, path=row["path"], instanceId=row["instanceId"], branch=branch,
+                dev=info.st_dev, ino=info.st_ino)
+
+
+def overlaps(a, b):
+    # A move or a branch switch must not make an unresolved claim disappear.
+    return (a["id"] == b["id"] or a["instanceId"] == b["instanceId"]
+            or (a["dev"], a["ino"]) == (b["dev"], b["ino"])
+            or a["branch"].casefold() == b["branch"].casefold())
+
+
+def docker(host, *args):
+    host.guard()
+    try:
+        out = subprocess.run([os.environ.get("CCBOX_ORCA_DOCKER") or "docker", *args],
+                             cwd=host.project, env=host.env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=min(6, host.deadline - time.monotonic()), check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused("Docker 占用或容器核验失败") from exc
+    return out.stdout.decode().removesuffix("\n")
+
+
+def containers(host, tree):
+    ids = docker(host, "ps", "-q", "--no-trunc", "--filter", "label=ccbox=1",
+                 "--filter", "label=ccbox.project=" + tree["path"]).splitlines()
+    require(all(re.fullmatch("[a-f0-9]{64}", cid) for cid in ids), "容器 ID 异常")
+    return ids
+
+
+def idle(host, tree):
+    for kind in ("terminal", "agent"):
+        flags = ("--limit", "10000") if kind == "terminal" else ()
+        result = host.call(kind, "list", "--worktree", selector(tree), *flags)
+        items = result[kind + "s"]
+        scope = result["hostScope"]
+        require(isinstance(items, list) and result["truncated"] is False
+                and scope["hostIds"] == ["local"] and scope["omittedHostIds"] == []
+                and (kind != "terminal" or result["totalCount"] == len(items)), "占用清单不完整")
+        if kind == "terminal":
+            handles = []
+            for item in items:
+                require(not item.get("agentIdentity"), "存在 Agent 终端。" + BUSY)
+                require(item["worktreeId"] == tree["id"] and item["worktreePath"] == tree["path"]
+                        and item["executionHostId"] == "local" and item["connected"] is True
+                        and item["orphaned"] is False and item.get("verdict", "live") == "live",
+                        "目标存在无法核实的终端")
+                handles.append(token(item["handle"]))
+        else:
+            require(not items, f"Orca 列出 {len(items)} 名 Agent。" + BUSY)
+    ids = containers(host, tree)
+    require(not ids, f"存在 {len(ids)} 个运行中的 ccbox 容器。" + BUSY)
+    return handles
+
+
+def own_run(host, run_id):
+    run = host.call("orchestration", "run-show", "--id", token(run_id), "--full")["run"]
+    require(run["id"] == run_id and run["coordinator_handle"] == host.handle,
+            "Run 不属于本终端")
+
+
+def placement(effects, tree):
+    rows = [e for e in effects if e["kind"] == "worktree"]
+    require(len(rows) == 1 and rows[0]["id"] == tree["id"] and rows[0]["action"] == "reused",
+            "派发未复用指定工作树")
+    for item in effects:
+        if "hostScope" in item:
+            local_scope(item)
+        if item["kind"] == "setup":
+            require(item["action"] == "not_applicable", "派发异常执行了初始化")
+    agents = [e for e in effects if e["kind"] == "terminal"]
+    require(len(agents) == 1 and agents[0]["role"] == "agent" and agents[0]["action"] == "created",
+            "没有新建独立员工终端")
+    return token(agents[0]["id"])
+
+
+def confirm_exit(host, resource):
+    # Orca 1.4.312 can say identity_changed after a normal shutdown. As in
+    # session.sh, only accept an exit record for the exact original process.
+    term = token(resource["terminalHandle"])
+    t = host.call("terminal", "show", "--terminal", term)["terminal"]
+    require(t["handle"] == term and t["executionHostId"] == "local"
+            and clean(t["ptyId"]) + ":" + token(t["incarnationId"]) == resource["endpointIncarnation"],
+            "终端实例已变")
+    t = host.call("terminal", "read", "--terminal", term, "--limit", "1")["terminal"]
+    require(t["handle"] == term and t["status"] == "exited", "无法确认原终端退出")
+
+
+def closed(host, info):
+    """Orca can stop an unretained worker without a separate release request."""
+    r = info["terminalResource"]
+    status = info["observation"]["status"]
+    if r.get("retainedReason") == "user_kept":
+        return False
+    if r["ownershipState"] == r["releaseState"] == "released":
+        if status == "identity_changed":
+            confirm_exit(host, r)
+        return status in ("exited", "missing", "identity_changed")
+    return (info["worker"]["state"] == "stopped" and r["ownershipState"] == "owned"
+            and r["releaseState"] == "not_requested" and status in ("exited", "missing"))
+
+
+def observe(host, dispatch, record, *, new=False, closing=False, op=None, info=None):
+    """Full worker + owner + original terminal + ccbox CID, also used for recovery."""
+    tree = record["tree"]
+    require(record["leader"] == host.handle and record["session"] == host.instance
+            and record["runtime"] == host.runtime and target(host, tree["id"]) == tree,
+            "领导、工作树实例、路径或分支已变")
+    if info is None:
+        info = host.call("orchestration", "worker-show", "--dispatch", token(dispatch), "--full")
+    d, w, r = info["dispatch"], info["worker"], info["terminalResource"]
+    # 1.4.312 may leave the host scope null on a reused local checkout. In this
+    # case require the resolved local instance, the original launch options AND
+    # the live local terminal and matching endpoint below. Never accept remote scope.
+    launch = w.get("startOptions") or {}
+    if d["hostScope"] is not None:
+        local_scope(d)
+    if new or (d["hostScope"] is None and not record.get("previous")):
+        require(launch["worktree"] == selector(tree) and launch["resolvedWorktreeId"] == tree["id"]
+                and launch["agent"] == record["agent"] and launch["terminal"] is None
+                and launch["setup"] == "not_applicable" and launch["setupSource"] == "existing_worktree",
+                "无法确认原本地工作树启动参数")
+    run, task = token(d["runId"]), token(d["taskId"])
+    own_run(host, run)
+    term = token(r["terminalHandle"])
+    require(d["id"] == w["dispatchId"] == r["ownerDispatchId"] == dispatch
+            and d.get("assigneeHandle", term) == term
+            and d.get("processIncarnation", r["endpointIncarnation"]) == r["endpointIncarnation"]
+            and d.get("retryOfDispatchId") == record.get("retry")
+            and d.get("followUpOf") == record.get("previous")
+            and w["worktreeId"] == r.get("worktreeId", tree["id"]) == tree["id"]
+            and r["endpointId"] == w.get("runtimeEpoch", host.runtime) == host.runtime
+            and w["agentTerminalHandle"] == term and term.startswith("term_")
+            and term != host.handle and not info.get("handedOnTo")
+            and not info.get("server") and not info.get("coordinatedFrom")
+            and info["observation"].get("terminalHandle", term) == term, "派发或终端归属不符")
+    released = closed(host, info)
+    require(not record.get("released") or released, "已结束的派发不能恢复控制权")
+    status = info["observation"]["status"]
+    retained = (r["ownershipState"] == "owned" and r["releaseState"] == "retained"
+                and r["retainedReason"] == "user_requested")
+    if op == "supplement":
+        require(retained and w["state"] == "stopped", "停止后保留状态已变")
+    if op == "fence":
+        require(released and status != "identity_changed", "未确认原终端关闭")
+    inactive = (op in ("supplement", "worker-release") and retained
+                and w["state"] in ("stopped", "succeeded", "failed", "abandoned")
+                and status in ("exited", "missing", "identity_changed"))
+    if inactive and status == "identity_changed":
+        confirm_exit(host, r)
+    if not released and not inactive:
+        require(status == "live" and info["observation"].get("exactWorker", True)
+                and w["state"] in
+                ("ready", "active", "succeeded", "failed", "stopped", "abandoned"),
+                "员工未就绪或终端存活状态不明")
+    if new:
+        require(placement(w["effects"], tree) == term and term not in record["prior"],
+                "未确认目标 Agent 或新终端")
+    actual = dict(run=run, task=task, terminal=term, resource=token(r["id"]),
+                  incarnation=clean(r["endpointIncarnation"]))
+    for k, value in actual.items():
+        require(record.get(k) in (None, value), "任务、派发或终端已替换")
+    ids = containers(host, tree)
+    if released and op != "fence":
+        require(closing and not ids, "尚未确认原终端与容器退出")
+    elif inactive and not ids:
+        require(record.get("cid"), "缺少原容器记录")
+    else:
+        require((r["ownershipState"] == "owned" or op == "fence") and len(ids) == 1
+                and record.get("cid", ids[0]) == ids[0], "未确认唯一的原 ccbox 容器")
+        require(status != "identity_changed", "终端身份已变")
+        if status == "live":
+            t = host.call("terminal", "show", "--terminal", term)["terminal"]
+            require(t["handle"] == term and t["connected"] is True and t["orphaned"] is False
+                    and t["executionHostId"] == "local" and t["worktreeId"] == tree["id"]
+                    and t["worktreePath"] == tree["path"] and
+                    clean(t["ptyId"]) + ":" + token(t["incarnationId"]) == actual["incarnation"],
+                    "员工终端与工作树不符")
+        cid = ids[0]
+        details = docker(host, "container", "inspect", "-f", INSPECT, cid)
+        require(details == "|".join([cid, "true", "true", "true", "1", term, "run", tree["path"],
+                                    LABELS[record["agent"]]]), "员工容器身份或项目标签不符")
+        actual["cid"] = cid
+    host.check_terminal()
+    return dict(record, **actual, released=released), w["state"]
+
+
+def verify(host, value, dispatch):
+    key = host.resolve(value)
+    data = registry(host)
+    record = data["workers"].get(dispatch)
+    pending = record is None
+    if pending:
+        record = data["pending"].get(key)
+    require(record and record["tree"]["id"] == key and record.get("dispatch", dispatch) == dispatch,
+            "没有匹配的原派发或待核记录")
+    record, state = observe(host, dispatch, record, new=pending,
+                            closing=not pending or record.get("dispatch") == dispatch)
+    if pending:
+        del data["pending"][key]
+    data["workers"][dispatch] = record
+    persist(host, data)
+    return dict(verified=True, dispatchId=dispatch, state=state, runId=record["run"],
+                worktreeId=key, selector=selector(record["tree"]), released=record["released"])
+
+
+def bound(host, op, dispatch, original_cid):
+    """Check the pinned identity before lifecycle calls and again before any fallback."""
+    data = registry(host)
+    workers = data["workers"]
+    info = host.call("orchestration", "worker-show", "--dispatch", token(dispatch), "--full")
+    require(info["worker"]["worktreeId"] not in data["pending"]
+            and not any(rec.get("dispatch") == dispatch for rec in data["pending"].values()), UNCERTAIN)
+    resource = info["terminalResource"]
+    previous = dispatch if dispatch in workers else None
+    if previous is None:
+        # Recover a lost send receipt only along Orca's recorded ownership chain.
+        for key, row in workers.items():
+            if "successor" not in row and (row["resource"] == resource["id"]
+                                            or row["terminal"] == resource["terminalHandle"]):
+                previous = key
+                break
+        if previous is None:
+            return  # unrelated current/new-child dispatch
+    require(op != "retry", "精准派发重试须用 --worktree 指定原实例")
+    record = workers[previous]
+    require("successor" not in record, "已交接，请使用最新派发编号")
+    host.refresh()
+    if op == "after" and info.get("handedOnTo"):
+        dispatch = token(info["handedOnTo"])
+        info = host.call("orchestration", "worker-show", "--dispatch", dispatch, "--full")
+    if previous != dispatch:
+        resource = info["terminalResource"]
+        require(previous in resource["priorOwnerDispatchIds"] and dispatch not in workers
+                and not record["released"], "无法证明原终端已转交给这个派发")
+        record = dict(record, task=None, dispatch=dispatch, previous=previous, retry=None)
+    checked, _ = observe(host, dispatch, record, closing=op == "after", op=op, info=info)
+    if op == "worker-release" and original_cid == "":
+        require(info["observation"]["status"] in ("exited", "missing", "identity_changed")
+                and not containers(host, record["tree"]), "未确认原容器已退出")
+    elif op in ("worker-stop", "worker-release", "fence", "supplement"):
+        require(original_cid == record["cid"], "回收前容器身份已变")
+    if op != "fence":
+        if previous != dispatch:
+            workers[previous]["successor"] = dispatch
+        workers[dispatch] = checked
+        persist(host, data)
+
+
+def options(host, args):
+    # Only accept the bridge's normalized argv. The selector, environment and output
+    # flags are reconstructed here. No path from a container is opened on the host.
+    opts = {}
+    fields = {"--task", "--spec", "--task-title", "--spec-file", "--parent", "--deps",
+              "--run", "--for", "--retry-of", "--agent", "--model", "--effort"}
+    it = iter(args)
+    for name in it:
+        if name in ("--json", "--full"):
+            continue
+        if name == "--environment":
+            require(next(it, None) == "local")
+            continue
+        require(name not in opts and (name in fields or name == "--keep-open"))
+        opts[name] = None if name == "--keep-open" else next(it, None)
+        if name in fields:
+            require(opts[name] and not opts[name].startswith("-"))
+    if "--spec-file" in opts:
+        require(opts["--spec-file"] == str(host.priv / "f.1"))
+    require(opts["--agent"] in LABELS)
+    require("--effort" not in opts or "--model" in opts, "--effort 要同时指定 --model")
+    return opts
+
+
+def check_tasks(host, opts):
+    run_id = opts.get("--run")
+    if not run_id:
+        run = host.call("orchestration", "run-current", "--full")["run"]
+        if run:
+            run_id = token(run["id"])
+            require(run["coordinator_handle"] == host.handle)
+    if run_id:
+        own_run(host, run_id)
+    tasks = set(json.loads(opts.get("--deps", "[]")))
+    tasks.update(opts[k] for k in ("--task", "--parent") if k in opts)
+    if tasks:
+        require(run_id, "任务需要本终端已绑定的 Run")
+        result = host.call("orchestration", "task-list", "--run", run_id, "--full")
+        require(result["runId"] == run_id and not result["legacyReadOnly"]
+                and tasks <= {t["id"] for t in result["tasks"] if t["run_id"] == run_id},
+                "任务、依赖或父任务不属于本 Run")
+    return run_id
+
+
+def check_previous(host, data, tree, run, opts):
+    retry = opts.get("--retry-of")
+    if retry:
+        old = data["workers"].get(retry)
+        require(old and old["tree"] == tree and old["task"] == opts["--task"] and old["run"] == run,
+                "仅可在原树上重试本次派发的原任务")
+        checked, state = observe(host, retry, old, closing=True)
+        require(checked["released"] and state == "failed", "须先确认原派发已失败并释放")
+    for key, old in data["workers"].items():
+        if old["released"] or "successor" in old or not overlaps(old["tree"], tree):
+            continue
+        # Native auto-release may have happened since the last call. Only retire a
+        # claim with evidence that the original resource was released, never by TTL.
+        info = host.call("orchestration", "worker-show", "--dispatch", key, "--full")
+        r = info["terminalResource"]
+        require(info["dispatch"]["id"] == info["worker"]["dispatchId"] == r["ownerDispatchId"] == key
+                and info["worker"]["worktreeId"] == tree["id"] and info["dispatch"]["runId"] == old["run"]
+                and r["endpointId"] == old["runtime"] and r["terminalHandle"] == old["terminal"]
+                and r["id"] == old["resource"] and r["endpointIncarnation"] == old["incarnation"]
+                and old["tree"] == tree and closed(host, info),
+                "原派发 " + key + " 尚未确认释放。" + BUSY)
+        old["released"] = True
+
+
+def start(host, value, timeout, *args):
+    opts = options(host, args)
+    key = host.resolve(value)
+    tree = target(host, key)
+    data = registry(host)
+    require(not any(overlaps(row["tree"], tree) for row in data["pending"].values()), UNCERTAIN)
+    run = check_tasks(host, opts)
+    check_previous(host, data, tree, run, opts)
+    prior = idle(host, tree)
+    host.refresh()
+    require(target(host, key) == tree, "派发前工作树已变")
+    host.check_terminal()
+    if run:
+        opts["--run"] = run
+    opts["--worktree"] = selector(tree)
+    argv = [host.bin, "orchestration", "worker-start", "--environment", "local", "--json", "--full"]
+    for k, v in opts.items():
+        argv.append(k)
+        if v is not None:
+            argv.append(v)
+    record = dict(tree=tree, leader=host.handle, session=host.instance, runtime=host.runtime,
+                  run=run, task=opts.get("--task"), agent=opts["--agent"], prior=prior,
+                  retry=opts.get("--retry-of"), createdAt=time.time())
+    data["pending"][key] = record
+    (host.priv / "targeted").touch()
+    persist(host, data)
+    (host.priv / "issued").touch()
+    try:
+        host.guard()
+        remaining = min(int(timeout), host.deadline - time.monotonic() - 12)
+        require(remaining > 0, "派发超时")
+        proc = subprocess.run(argv, cwd=host.project, env=host.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining)
+        # Preserve Orca's recovery IDs even when the receipt itself cannot be trusted.
+        sys.stdout.buffer.write(proc.stdout)
+        sys.stderr.buffer.write(proc.stderr)
+        raw = decode(proc.stdout)
+        require(raw["_meta"]["runtimeId"] == host.runtime, "Orca 运行时已变")
+        result = raw["result"]
+        dispatch = token(result["dispatchId"])
+        record["dispatch"] = dispatch
+        persist(host, data)
+        require(dispatch not in data["workers"] and proc.returncode == 0
+                and raw["ok"] is True and result["state"] == "ready", "未收到全新 ready 回执")
+        record["terminal"] = placement(result["effects"], tree)
+        for field in ("task", "run"):
+            actual = token(result[field + "Id"])
+            require(record[field] in (None, actual), "派发的 Run 或任务与请求不符")
+            record[field] = actual
+        persist(host, data)
+        host.refresh()
+        verify(host, selector(tree), dispatch)
+        print("ccbox: 已核验工作树实例、Run、独立终端和 ccbox 容器。", file=sys.stderr)
+        return 0
+    except (Refused, OSError, ValueError, TypeError, KeyError, AttributeError,
+            RuntimeError, subprocess.SubprocessError) as exc:
+        print("ccbox:", str(exc) if isinstance(exc, Refused) else "未确认回执", UNCERTAIN, file=sys.stderr)
+        return 75

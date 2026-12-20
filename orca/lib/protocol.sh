@@ -87,7 +87,15 @@ handle() {   # 处理一行请求
   policy
   if [ -z "$DENY" ] && [ -n "$OWN_SUB" ]; then
     own_check "$OWN_DISPATCH" || DENY="$OWN_WHY"
+    if [ -z "$DENY" ] && [ -n "$WT_RUN" ] && [ "$WT_RUN" != "$OWN_RUN" ]; then
+      DENY="发信的 Run 与派发不一致"
+    fi
+    if [ -z "$DENY" ]; then check_binding "$OWN_SUB" "$OWN_DISPATCH" || DENY="$OWN_WHY"; fi
     is_lead || DENY="任命已撤销，拒绝操作 worker"
+  fi
+  if [ -z "$DENY" ] && [ -n "$WT_RETRY" ] && [ -z "$WT_TARGET" ]; then
+    # 即使省略 --worktree，Orca 也会沿用原目标。不可绕过原 Run 及已有树记录。
+    if ! own_check "$WT_RETRY" || ! check_binding retry "$WT_RETRY"; then DENY="$OWN_WHY"; fi
   fi
   if [ -z "$DENY" ] && [ -n "$WT_START" ]; then
     prepare_group
@@ -95,7 +103,7 @@ handle() {   # 处理一行请求
   if [ -z "$DENY" ] && [ -n "$COUNT_START" ]; then
     if ! is_lead; then
       DENY="领导任命已撤销，未派发"
-    elif ! reserve_start; then
+    elif ! reserve_start "${WT_TARGET:+check}"; then
       DENY="派得太快了：${LEAD_WINDOW} 秒里最多起 ${LEAD_MAX} 个 worker。等已经派出去的干完再派"
     fi
   fi
@@ -107,6 +115,14 @@ handle() {   # 处理一行请求
     worktree_helper manage "${ARGS[@]:1}" > "$PRIV/out" 2> "$PRIV/err"
     RC=$?
     log "工作树请求 #$id → 退出码 $RC"
+    reply "$id" "$RC" || return 1
+  elif [ -n "$WT_TARGET" ]; then
+    # Python 持仓库锁直到回执及容器复核结束。限流只计已进入写入阶段的请求。
+    rm -f "$PRIV/issued"
+    worktree_helper dispatch "$WT_TARGET" "$CMD_TIMEOUT" "${FINAL[@]:2}" > "$PRIV/out" 2> "$PRIV/err"
+    RC=$?
+    if [ -f "$PRIV/issued" ]; then reserve_start; rm -f "$PRIV/issued"; fi
+    log "已有树派发 #$id → 退出码 $RC"
     reply "$id" "$RC" || return 1
   else
     run_orca
@@ -126,6 +142,11 @@ handle() {   # 处理一行请求
 "
         fi ;;
     esac
+    if [ -n "$OWN_SUB" ] && [ "$RC" = 0 ] && ! check_binding after "$OWN_DISPATCH"; then
+      RC=75
+      NOTES="${NOTES}ccbox: ${OWN_WHY}。操作可能已生效，请先核对派发和工作树。
+"
+    fi
     if [ -n "$START_KEPT_DEFAULT" ] && [ "$RC" -eq 0 ]; then
       NOTES="${NOTES}ccbox: 这个 worker 开在新工作区（new-child），Orca 默认一直留着它的终端和容器，干完也不会自动关。验收完、不再给它发后续任务，就 orca orchestration worker-release --dispatch <派发编号> 回收。
 "

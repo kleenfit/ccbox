@@ -135,7 +135,7 @@ remove_private_files() {
   rm -f "$PRIV/own-w.json" "$PRIV/own-r.json" "$PRIV/main.out" "$PRIV/main.err" 2>/dev/null
   # 临时目录由桥自己收掉：从 Orca 启动时 ccbox 已经 exec 成了 docker，没有别人来收。
   # 只删自己放进去的文件，再删空目录；目录里要是有别的东西，rmdir 会失败，就留着。
-  rm -f "$PRIV/group-start" "$PRIV/group-check" 2>/dev/null
+  rm -f "$PRIV/group-start" "$PRIV/group-check" "$PRIV/issued" "$PRIV/targeted" 2>/dev/null
   rm -f "$PRIV/cid" "$PRIV/timedout" "$PRIV/pid" "$PRIV/info" "$PRIV/lead" 2>/dev/null
   rmdir "$PRIV" 2>/dev/null
   log "桥退出"
