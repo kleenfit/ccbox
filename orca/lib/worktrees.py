@@ -350,11 +350,14 @@ def main():
     if mode == "manage":
         op, opts = parse(args)
     # Leave room in the shim's 150 s window for worker-start (default timeout 120 s).
-    timeout = {"manage": 100, "dispatch": 140, "bound": 20}.get(mode, 13)
+    timeout = {"manage": 100, "dispatch": 140, "delegate": 140, "bound": 20}.get(mode, 13)
     host = Host(*sys.argv[1:6], timeout=timeout, lazy=mode in ("prepare", "bound"))
     if mode == "dispatch":
         from worktree_dispatch import start
         sys.exit(start(host, *args))
+    if mode == "delegate":
+        from grant_dispatch import delegate
+        sys.exit(delegate(host, *args))
     if mode == "bound":
         from worktree_dispatch import bound
         bound(host, *args)

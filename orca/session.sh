@@ -38,7 +38,7 @@ orca_bridge_stop() {
   [ -n "$ORCA_PRIV" ] && [ -d "$ORCA_PRIV" ] || return 0
   if [ -z "$ORCA_BRIDGE_PID" ]; then
     # 尚未创建桥。成功交接后由桥独占目录，避免抢先清除 CID 和任命。
-    rm -f "$ORCA_PRIV/info" "$ORCA_PRIV/lead"
+    rm -f "$ORCA_PRIV/info" "$ORCA_PRIV/lead" "$ORCA_PRIV/mounts.json" "$ORCA_PRIV/binds"
     rmdir "$ORCA_PRIV" 2>/dev/null || true
     return 0
   fi
@@ -50,6 +50,40 @@ orca_bridge_stop() {
     [ -d "$ORCA_PRIV" ] || break
     sleep 0.1
   done
+}
+
+session_mounts() {
+  local file id bind
+  [ -n "${GIT_COMMON:-}" ] || return 0
+  # Version checks and other non-interactive processes cannot claim a TUI Worker.
+  [ "$TTY" = -it ] || return 0
+  for file in "$CCBOX_DIR"/orca/lib/{grant_launch,grant_paths,worktree_host}.py; do
+    [ -f "$file" ] && [ ! -L "$file" ] && [ ! -L "$CCBOX_DIR/orca/lib" ] || die "无法核实挂载处理器"
+  done
+  /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/grant_launch.py" \
+    "$ORCA_PRIV" "$PROJ" "$GIT_COMMON" "$ORCA_TERMINAL_HANDLE" "$AGENT" "$1" "$2" "$3" \
+    "${#EXPLICIT_RO[@]}" "${EXPLICIT_RO[@]}" "${MOUNTS[@]}" > "$ORCA_PRIV/binds" ||
+    die "未能核实目录委派，终止启动"
+  if [ -s "$ORCA_PRIV/binds" ]; then
+    {
+      IFS= read -r id || die "缺少委派编号"
+      [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || die "委派编号异常"
+      MOUNTS=()
+      while IFS= read -r bind; do MOUNTS+=(--mount "$bind"); done
+    } < "$ORCA_PRIV/binds"
+    [ "${#MOUNTS[@]}" -gt 0 ] || die "缺少已核验挂载"
+    # 新容器先等待宿主核验实际挂载。超时或任命撤销时原入口和 Agent 均不会运行。
+    ARGS+=(--label "ccbox.grant=$id" --entrypoint /usr/bin/python3)
+    launch_prefix=(-ISB -c 'import os,sys,time
+gate="/tmp/ccbox-grant-"+sys.argv[1]
+for _ in range(300):
+    if os.path.isfile(gate):
+        os.unlink(gate)
+        os.execv("/opt/ccbox/entrypoint.sh",["/opt/ccbox/entrypoint.sh",*sys.argv[2:]])
+    time.sleep(.1)
+sys.exit("ccbox: 未收到宿主对目录委派的确认")' "$id")
+  fi
+  rm -f "$ORCA_PRIV/binds"
 }
 
 orca_bridge() {   # $1 = run / shell。往 ARGS 里加挂载，并在后台启动桥
@@ -96,6 +130,7 @@ orca_bridge() {   # $1 = run / shell。往 ARGS 里加挂载，并在后台启�
   trap orca_bridge_stop EXIT
   trap 'exit 129' HUP
   trap 'exit 143' TERM
+  session_mounts "$1" "$shim" "$bin"
   ARGS+=(--cidfile "$ORCA_PRIV/cid")
   # 这个会话的基本情况，给 ccbox lead 列清单用；--lead 就是启动时直接任命
   printf '%s\n' "$AGENT" "$PROJ" "$ORCA_TERMINAL_HANDLE" "$(date '+%m-%d %H:%M')" > "$ORCA_PRIV/info" 2>/dev/null || true

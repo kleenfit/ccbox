@@ -54,6 +54,7 @@ cmd_login() {
 # 前台 Agent 和调试 shell 共用同一个容器准备流程。
 cmd_interactive() {
   local mode="$1" binary="$2"
+  local launch_prefix=()
   set_project
   project_mounts
   need_docker
@@ -62,7 +63,7 @@ cmd_interactive() {
   tty_flag
   session_prepare "$mode"
   local run_args=(run --rm "$TTY" --detach-keys "$DETACH_KEYS" "${ARGS[@]}" "${MOUNTS[@]}"
-                  -w "$PROJ" "$IMAGE" "$binary" "${PASS[@]}")
+                  -w "$PROJ" "$IMAGE" "${launch_prefix[@]}" "$binary" "${PASS[@]}")
   if [ -n "$FRONT" ]; then
     trap - EXIT HUP TERM
     exec "$FRONT" "${run_args[@]}"

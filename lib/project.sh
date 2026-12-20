@@ -55,6 +55,7 @@ contains_ccbox() {
 }
 
 MOUNTS=()
+EXPLICIT_RO=()
 WRITABLE_TARGETS=()
 MOUNT_TARGETS=""   # 已经挂过的目标路径，一行一个；同一个目标只挂第一次
 NL='
@@ -84,6 +85,7 @@ add_mount() {   # $1 目录，$2 = ro 或 rw
   if [ "$2" = rw ] && contains_ccbox "$p"; then
     die "不能可写挂载 ${p}：里面有 ccbox 自己的文件。请到具体的项目目录里运行"
   fi
+  if [ "$2" = ro ]; then EXPLICIT_RO+=("$p"); fi
   mount_arg "$p" "$p" "$2"
 }
 

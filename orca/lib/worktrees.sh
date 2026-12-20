@@ -7,7 +7,7 @@ worktree_helper() {
     echo "ccbox: 未核实 Leader 的本地终端或 Git 仓库" >&2
     return 126
   fi
-  for file in "$helper" "$modules"/worktree_{host,create,dispatch}.py; do
+  for file in "$helper" "$modules"/worktree_{host,create,dispatch}.py "$modules"/grant_{paths,binding,launch,dispatch}.py; do
     if [ ! -x "$py" ] || [ ! -f "$file" ] || [ -L "$file" ] || [ -L "$modules" ]; then
       echo "ccbox: 缺少受信任的工作树处理器或 /usr/bin/python3" >&2
       return 126

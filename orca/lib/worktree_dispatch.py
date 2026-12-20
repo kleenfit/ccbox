@@ -18,7 +18,9 @@ LABELS = {"claude": "", "codex": "codex", "antigravity": "agy", "cursor": "curso
 INSPECT = ('{{.Id}}|{{.State.Running}}|{{.HostConfig.AutoRemove}}|{{.Config.Tty}}|'
            '{{index .Config.Labels "ccbox"}}|{{index .Config.Labels "ccbox.orca.terminal"}}|'
            '{{index .Config.Labels "ccbox.mode"}}|{{index .Config.Labels "ccbox.project"}}|'
-           '{{index .Config.Labels "ccbox.agent"}}')
+           # Docker can render an absent map entry as "<no value>". Claude omits
+           # this label. Suppress only a missing/empty value, never a literal string.
+           '{{if index .Config.Labels "ccbox.agent"}}{{index .Config.Labels "ccbox.agent"}}{{end}}')
 
 
 def registry(host):
@@ -211,6 +213,16 @@ def observe(host, dispatch, record, *, new=False, closing=False, op=None, info=N
                 "未确认目标 Agent 或新终端")
     actual = dict(run=run, task=task, terminal=term, resource=token(r["id"]),
                   incarnation=clean(r["endpointIncarnation"]))
+    if record.get("grant"):
+        audit = decode(read(host.store / ("grant-" + token(record["grant"]) + ".json")))
+        require(audit["request"] == record["grant"] and audit["runtime"] == host.runtime
+                and audit["leader"] == host.handle and audit["session"] == host.instance
+                and audit["tree"] == tree["id"] and audit["terminal"] == term
+                and audit["incarnation"] == actual["incarnation"] and audit["run"] == run
+                and (record.get("previous") or (audit["dispatch"] == dispatch and audit["task"] == task)),
+                "缺少与原容器匹配的委派记录")
+        require(record.get("cid", audit["cid"]) == audit["cid"], "委派容器已改变")
+        record = dict(record, cid=audit["cid"])
     for k, value in actual.items():
         require(record.get(k) in (None, value), "任务、派发或终端已替换")
     ids = containers(host, tree)
@@ -247,6 +259,15 @@ def verify(host, value, dispatch):
         record = data["pending"].get(key)
     require(record and record["tree"]["id"] == key and record.get("dispatch", dispatch) == dispatch,
             "没有匹配的原派发或待核记录")
+    if pending and record.get("grant") and not os.path.lexists(
+            host.store / ("grant-" + token(record["grant"]) + ".json")):
+        from grant_dispatch import failed_start
+        failure = failed_start(host, dispatch, record)
+        data.setdefault("failedStarts", {})[dispatch] = dict(record, **failure)
+        del data["pending"][key]
+        persist(host, data)
+        return dict(verified=True, dispatchId=dispatch, state="failed", worktreeId=key,
+                    selector=selector(record["tree"]), granted=False, terminalExited=True)
     record, state = observe(host, dispatch, record, new=pending,
                             closing=not pending or record.get("dispatch") == dispatch)
     if pending:
@@ -260,6 +281,7 @@ def verify(host, value, dispatch):
 def bound(host, op, dispatch, original_cid):
     """Check the pinned identity before lifecycle calls and again before any fallback."""
     data = registry(host)
+    require(dispatch not in data.get("failedStarts", {}), "这次委派未启动，原终端已退出")
     workers = data["workers"]
     info = host.call("orchestration", "worker-show", "--dispatch", token(dispatch), "--full")
     require(info["worker"]["worktreeId"] not in data["pending"]
@@ -300,12 +322,14 @@ def bound(host, op, dispatch, original_cid):
         persist(host, data)
 
 
-def options(host, args):
+def options(host, args, native=False):
     # Only accept the bridge's normalized argv. The selector, environment and output
     # flags are reconstructed here. No path from a container is opened on the host.
     opts = {}
     fields = {"--task", "--spec", "--task-title", "--spec-file", "--parent", "--deps",
               "--run", "--for", "--retry-of", "--agent", "--model", "--effort"}
+    if native:
+        fields.update(("--worktree", "--setup", "--name"))
     it = iter(args)
     for name in it:
         if name in ("--json", "--full"):
@@ -368,7 +392,7 @@ def check_previous(host, data, tree, run, opts):
         old["released"] = True
 
 
-def start(host, value, timeout, *args):
+def start(host, value, timeout, *args, grants=None):
     opts = options(host, args)
     key = host.resolve(value)
     tree = target(host, key)
@@ -391,16 +415,26 @@ def start(host, value, timeout, *args):
     record = dict(tree=tree, leader=host.handle, session=host.instance, runtime=host.runtime,
                   run=run, task=opts.get("--task"), agent=opts["--agent"], prior=prior,
                   retry=opts.get("--retry-of"), createdAt=time.time())
+    grant = None
+    if grants:
+        from grant_dispatch import Grant
+        from grant_paths import check_project
+        grant = Grant(host, grants)
+        check_project(grant.plan, tree["path"])
+        record["grant"] = grant.id
     data["pending"][key] = record
     (host.priv / "targeted").touch()
     persist(host, data)
-    (host.priv / "issued").touch()
     try:
         host.guard()
         remaining = min(int(timeout), host.deadline - time.monotonic() - 12)
         require(remaining > 0, "派发超时")
-        proc = subprocess.run(argv, cwd=host.project, env=host.env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining)
+        if grant:
+            proc = grant.run(argv, opts, tree, remaining)
+        else:
+            (host.priv / "issued").touch()
+            proc = subprocess.run(argv, cwd=host.project, env=host.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining)
         # Preserve Orca's recovery IDs even when the receipt itself cannot be trusted.
         sys.stdout.buffer.write(proc.stdout)
         sys.stderr.buffer.write(proc.stderr)
@@ -410,6 +444,8 @@ def start(host, value, timeout, *args):
         dispatch = token(result["dispatchId"])
         record["dispatch"] = dispatch
         persist(host, data)
+        if grant:
+            grant.receipt(result)
         require(dispatch not in data["workers"] and proc.returncode == 0
                 and raw["ok"] is True and result["state"] == "ready", "未收到全新 ready 回执")
         record["terminal"] = placement(result["effects"], tree)
@@ -424,5 +460,7 @@ def start(host, value, timeout, *args):
         return 0
     except (Refused, OSError, ValueError, TypeError, KeyError, AttributeError,
             RuntimeError, subprocess.SubprocessError) as exc:
+        if grant:
+            print("ccbox:", grant.failure or "", "核对 request-show --request " + grant.id, file=sys.stderr)
         print("ccbox:", str(exc) if isinstance(exc, Refused) else "未确认回执", UNCERTAIN, file=sys.stderr)
         return 75

@@ -16,6 +16,7 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
   WT_RETRY=""
   WT_SEND=""
   WT_RUN=""
+  WT_GRANTS=()
   if is_lead; then role=lead; fi
   if [ "$role" != "$LAST_ROLE" ]; then
     if [ "$role" = lead ]; then log "这个会话被任命为领导：可以派活（只能派给 ${LEAD_AGENTS}）"; else log "这个会话不再是领导"; fi
@@ -102,7 +103,24 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
   while [ "$i" -lt "$n" ]; do
     a="${ARGS[$i]}"
     [ "${KIND[$i]}" = A ] || { DENY="文件内容只能跟在 --body-file 这类参数后面"; return; }
-    if [ "$a" = --help ]; then FINAL=(orchestration "$sub" --help); NOTES=""; return; fi
+    if [ "$a" = --help ]; then
+      FINAL=(orchestration "$sub" --help)
+      NOTES=""; WT_GRANTS=(); WT_TARGET=""; WT_RETRY=""
+      return
+    fi
+    # 委派只由宿主处理。选项可重复，目录不进入原生 CLI 或 Agent 参数。
+    if [ "$sub" = worker-start ] && [ "$role" = lead ]; then
+      case "$a" in
+        -r|--ro|-w|--rw)
+          i=$((i + 1))
+          [ "$i" -lt "$n" ] && [ "${KIND[$i]}" = A ] && [[ "${ARGS[$i]}" = /* ]] ||
+            { DENY="委派需要已有目录的绝对物理路径"; return; }
+          case "$a" in -r|--ro) k=ro ;; *) k=rw ;; esac
+          WT_GRANTS+=("$k" "${ARGS[$i]}")
+          i=$((i + 1))
+          continue ;;
+      esac
+    fi
     case "$a" in
       --*=*) DENY="参数和值请分开写（${a%%=*} <值>）"; return ;;
       --*) ;;
@@ -257,6 +275,10 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
   if [ -n "$WT_SEND" ]; then OWN_SUB=send; OWN_DISPATCH="$WT_SEND"; fi
 
   if [ "$sub" = worker-start ]; then   # 只有领导能走到这里
+    if [ "${#WT_GRANTS[@]}" -gt 0 ]; then
+      [ -z "$WT_REPLAY" ] || { DENY="不能通过 --retry-request 重放委派，请先核对原派发"; return; }
+      [ -z "$has_retry" ] || [ -n "$wt" ] || { DENY="委派重试要明确指定 --worktree"; return; }
+    fi
     [ -n "$has_agent" ] || { DENY="worker-start 要用 --agent 指定让谁干（${LEAD_AGENTS}）"; return; }
     [ -n "$source" ] || { DENY="派发需要 --task / --spec / --spec-file"; return; }
     if [ -n "$has_retry" ] && [ "$source" != --task ]; then

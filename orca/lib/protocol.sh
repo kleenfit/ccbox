@@ -17,7 +17,7 @@ reply_deny() {   # $1 请求编号，$2 原因
 }
 
 handle() {   # 处理一行请求
-  local line="$1" id n i t v f size
+  local line="$1" id n i t v f size deferred=""
   T=()
   IFS=' ' read -r -a T <<< "$line"
   if [ "${T[0]:-}" != Q ]; then log "忽略一行看不懂的内容（${#line} 字节）"; return 0; fi
@@ -101,9 +101,10 @@ handle() {   # 处理一行请求
     prepare_group
   fi
   if [ -z "$DENY" ] && [ -n "$COUNT_START" ]; then
+    if [ -n "$WT_TARGET" ] || [ "${#WT_GRANTS[@]}" -gt 0 ]; then deferred=check; fi
     if ! is_lead; then
       DENY="领导任命已撤销，未派发"
-    elif ! reserve_start "${WT_TARGET:+check}"; then
+    elif ! reserve_start "$deferred"; then
       DENY="派得太快了：${LEAD_WINDOW} 秒里最多起 ${LEAD_MAX} 个 worker。等已经派出去的干完再派"
     fi
   fi
@@ -116,13 +117,18 @@ handle() {   # 处理一行请求
     RC=$?
     log "工作树请求 #$id → 退出码 $RC"
     reply "$id" "$RC" || return 1
-  elif [ -n "$WT_TARGET" ]; then
+  elif [ -n "$WT_TARGET" ] || [ "${#WT_GRANTS[@]}" -gt 0 ]; then
     # Python 持仓库锁直到回执及容器复核结束。限流只计已进入写入阶段的请求。
     rm -f "$PRIV/issued"
-    worktree_helper dispatch "$WT_TARGET" "$CMD_TIMEOUT" "${FINAL[@]:2}" > "$PRIV/out" 2> "$PRIV/err"
+    if [ "${#WT_GRANTS[@]}" -gt 0 ]; then
+      worktree_helper delegate "$WT_TARGET" "$CMD_TIMEOUT" "${#WT_GRANTS[@]}" "${WT_GRANTS[@]}" "${FINAL[@]:2}" > "$PRIV/out" 2> "$PRIV/err"
+    else
+      worktree_helper dispatch "$WT_TARGET" "$CMD_TIMEOUT" "${FINAL[@]:2}" > "$PRIV/out" 2> "$PRIV/err"
+    fi
     RC=$?
     if [ -f "$PRIV/issued" ]; then reserve_start; rm -f "$PRIV/issued"; fi
-    log "已有树派发 #$id → 退出码 $RC"
+    if [ "$WT_START" = grouped ]; then finish_group; fi
+    log "工作树派发 #$id 委派 $((${#WT_GRANTS[@]} / 2)) 项 → 退出码 $RC"
     reply "$id" "$RC" || return 1
   else
     run_orca

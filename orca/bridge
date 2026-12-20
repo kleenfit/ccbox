@@ -6,7 +6,7 @@
 # 白名单，放行的用 Mac 上真的 orca 执行，再把输出和退出码发回去。
 #
 # 改这个文件时别破坏下面几条：
-#   1. 容器发来的东西只当文字处理：不 eval，不拼命令行，不打开容器给的任何路径。
+#   1. 容器发来的东西只当文字处理：不 eval，不拼命令行。委派目录仅在已核实的业务根下逐级检查。
 #      --body-file 这类参数的文件内容由容器里的替身读好发过来，这里存成自己的临时文件再交给 orca。
 #   2. 默认拒绝：子命令、参数名、参数值都要在下面的表里对得上才放行。
 #   3. 只以本终端的身份说话：--from、--to 一律去掉（worker 的信默认发给自己的 coordinator），
@@ -135,7 +135,7 @@ remove_private_files() {
   rm -f "$PRIV/own-w.json" "$PRIV/own-r.json" "$PRIV/main.out" "$PRIV/main.err" 2>/dev/null
   # 临时目录由桥自己收掉：从 Orca 启动时 ccbox 已经 exec 成了 docker，没有别人来收。
   # 只删自己放进去的文件，再删空目录；目录里要是有别的东西，rmdir 会失败，就留着。
-  rm -f "$PRIV/group-start" "$PRIV/group-check" "$PRIV/issued" "$PRIV/targeted" 2>/dev/null
+  rm -f "$PRIV/group-start" "$PRIV/group-check" "$PRIV/issued" "$PRIV/targeted" "$PRIV/mounts.json" 2>/dev/null
   rm -f "$PRIV/cid" "$PRIV/timedout" "$PRIV/pid" "$PRIV/info" "$PRIV/lead" 2>/dev/null
   rmdir "$PRIV" 2>/dev/null
   log "桥退出"
