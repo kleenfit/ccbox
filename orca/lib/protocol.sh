@@ -1,0 +1,122 @@
+# shellcheck shell=bash
+reply() {   # $1 请求编号，$2 退出码；正文取自 $PRIV/out、$PRIV/err
+  local o e
+  o="$(head -c "$MAX_OUT" "$PRIV/out" 2>/dev/null | b64e)"
+  e="$(head -c "$MAX_OUT" "$PRIV/err" 2>/dev/null | b64e)"
+  printf '%s %s O:%s E:%s\n' "$1" "$2" "$o" "$e" >&7 2>/dev/null
+}
+
+reply_deny() {   # $1 请求编号，$2 原因
+  : > "$PRIV/out"
+  {
+    printf 'ccbox: 桥没有放行这条命令：%s\n' "$2"
+    printf '容器里的 orca 只转发 worker 用的这几条：orca orchestration send / check / reply / ask / brief / request-show / task-update --note。\n'
+    printf '别的 Orca 操作请把命令写给用户，让他在 Mac 上执行；不要换个写法重试。\n'
+  } > "$PRIV/err"
+  reply "$1" 126
+}
+
+handle() {   # 处理一行请求
+  local line="$1" id n i t v f size
+  T=()
+  IFS=' ' read -r -a T <<< "$line"
+  if [ "${T[0]:-}" != Q ]; then log "忽略一行看不懂的内容（${#line} 字节）"; return 0; fi
+  id="${T[1]:-}"
+  case "$id" in
+    ''|*[!A-Za-z0-9]*) log "忽略：请求编号不合法"; return 0 ;;
+  esac
+  [ "${#id}" -le 32 ] || { log "忽略：请求编号太长"; return 0; }
+
+  ARGS=()
+  KIND=()
+  n=$(( ${#T[@]} - 2 ))
+  if [ "$n" -lt 1 ] || [ "$n" -gt "$MAX_ARGS" ]; then
+    log "拒绝 #$id 参数个数不对（${n}）"
+    reply_deny "$id" "参数个数不对（最多 $MAX_ARGS 个）"
+    return 0
+  fi
+  f=0
+  i=2
+  while [ "$i" -lt "${#T[@]}" ]; do
+    t="${T[$i]}"
+    case "$t" in
+      A:*)
+        case "${t#A:}" in
+          *[!A-Za-z0-9+/=]*) log "拒绝 #$id 参数编码不对"; reply_deny "$id" "参数编码不对"; return 0 ;;
+        esac
+        v="$(printf '%s' "${t#A:}" | b64d && printf x)" || {
+          reply_deny "$id" "参数解码失败"; return 0
+        }
+        v="${v%x}"
+        # Bash 字符串不能保存 NUL，拒绝解码后内容发生变化的参数。
+        if [ "$(printf '%s' "$v" | b64e)" != "${t#A:}" ]; then
+          reply_deny "$id" "参数编码不一致"; return 0
+        fi
+        if [ "${#v}" -gt "$MAX_ARG" ]; then
+          log "拒绝 #$id 单个参数太长（${#v} 字节）"
+          reply_deny "$id" "有一个参数太长（${#v} 字节，上限 ${MAX_ARG}）。长正文写进文件，用 --body-file 传"
+          return 0
+        fi
+        ARGS+=("$v")
+        KIND+=(A) ;;
+      F:*)
+        f=$((f + 1))
+        if [ "$f" -gt 2 ]; then log "拒绝 #$id 文件太多"; reply_deny "$id" "一条命令最多带 2 个文件"; return 0; fi
+        if [ -n "$(printf '%s' "${t#F:}" | tr -d 'A-Za-z0-9+/=' | head -c 1)" ]; then
+          log "拒绝 #$id 文件编码不对"; reply_deny "$id" "文件编码不对"; return 0
+        fi
+        printf '%s' "${t#F:}" | b64d > "$PRIV/f.$f" || {
+          reply_deny "$id" "文件解码失败"; return 0
+        }
+        size=$(( $(wc -c < "$PRIV/f.$f") ))
+        if [ "$size" -gt "$MAX_FILE" ]; then
+          log "拒绝 #$id 文件太大（$size 字节）"
+          reply_deny "$id" "文件太大（$size 字节，上限 ${MAX_FILE}）"
+          return 0
+        fi
+        ARGS+=("$PRIV/f.$f")
+        KIND+=(F) ;;
+      *)
+        log "拒绝 #$id 请求格式不对"
+        reply_deny "$id" "请求格式不对"
+        return 0 ;;
+    esac
+    i=$((i + 1))
+  done
+
+  policy
+  if [ -z "$DENY" ] && [ -n "$OWN_SUB" ]; then
+    own_check "$OWN_DISPATCH" || DENY="$OWN_WHY"
+    is_lead || DENY="任命已撤销，拒绝操作 worker"
+  fi
+  if [ -n "$DENY" ]; then
+    # 未通过策略的输入可能夹带自由文本，详情只回给调用者。
+    log "拒绝 #$id 策略检查未通过（$n 个参数）"
+    reply_deny "$id" "$DENY"
+  else
+    run_orca
+    log "放行 #$id $(describe "${FINAL[@]}") → 退出码 $RC"
+    case "$OWN_SUB" in
+      worker-stop|worker-release)
+        # 下面还要跑 orca 和 docker，先把这条命令自己的输出收好
+        mv -f "$PRIV/out" "$PRIV/main.out"; mv -f "$PRIV/err" "$PRIV/main.err"
+        CONFIRM_RC="$RC"
+        confirm_worker_container
+        rm -f "$PRIV/terminal.json" "$PRIV/release.json"
+        mv -f "$PRIV/main.out" "$PRIV/out"; mv -f "$PRIV/main.err" "$PRIV/err"
+        RC="$CONFIRM_RC"
+        if [ "$RC" = 75 ]; then
+          NOTES="${NOTES}ccbox: 未确认回收。先查 orca orchestration worker-show --dispatch ${OWN_DISPATCH}，不要直接重试。
+"
+        fi ;;
+    esac
+    if [ -n "$START_KEPT_DEFAULT" ] && [ "$RC" -eq 0 ]; then
+      NOTES="${NOTES}ccbox: 这个 worker 开在新工作区（new-child），Orca 默认一直留着它的终端和容器，干完也不会自动关。验收完、不再给它发后续任务，就 orca orchestration worker-release --dispatch <派发编号> 回收。
+"
+    fi
+    [ -z "$NOTES" ] || printf '%s' "$NOTES" >> "$PRIV/err"
+    reply "$id" "$RC" || { log "回复写不出去，连接断了"; return 1; }
+  fi
+  rm -f "$PRIV"/f.[0-9]*
+  return 0
+}
