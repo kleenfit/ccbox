@@ -2,6 +2,6 @@
 
 This historical snapshot is for change review only. It is incomplete and has no installation or safety assessment. Do not build, install or run it.
 
-Stage 2 — Split host, image and relay responsibilities
+Stage 3 — Group worktrees with reversible plans
 
 The local reconstruction identity and timestamps describe the reconstruction. Original attribution and distribution terms await owner review. No license is granted here.

@@ -1,9 +1,17 @@
 # shellcheck shell=bash
 policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
   local n="${#ARGS[@]}" i a v k sub rest part role=worker has_agent="" wt="" has_retry="" keep_open=""
+  local start_flags=" " source=""
   OWN_DISPATCH=""
   OWN_SUB=""
   START_KEPT_DEFAULT=""
+  WT_MANAGE=""
+  WT_GROUP=""
+  WT_NAME=""
+  WT_START=""
+  COUNT_START=""
+  WT_JSON=""
+  WT_REPLAY=""
   if is_lead; then role=lead; fi
   if [ "$role" != "$LAST_ROLE" ]; then
     if [ "$role" = lead ]; then log "这个会话被任命为领导：可以派活（只能派给 ${LEAD_AGENTS}）"; else log "这个会话不再是领导"; fi
@@ -50,6 +58,19 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
         i=$((i + 1))
       done
       return ;;
+    worktree)
+      [ "$role" = lead ] || { DENY="工作树整理仅供已任命的领导使用"; return; }
+      # 不传给 run_orca。专用处理器只从已验证的宿主记录重建命令。
+      for ((i=1; i<n; i++)); do
+        if [ "${KIND[$i]}" = F ]; then
+          [ "${ARGS[$((i-1))]}" = --body-file ] && [ "${ARGS[$i]}" = "$PRIV/f.1" ] ||
+            { DENY="表格只能用 --body-file 传入一次"; return; }
+        elif [ "${ARGS[$((i-1))]}" = --body-file ]; then
+          DENY="只接收表格内容，不接受宿主路径"; return
+        fi
+      done
+      WT_MANAGE=1
+      return ;;
     orchestration) ;;
     *)
       DENY="只能用 orca orchestration（worker 的那几条）"
@@ -83,6 +104,15 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
       --*) ;;
       *) DENY="多出来一段不认识的内容：$(clean "$a" 40)。带空格的值要加引号；以 - 开头的正文用 --body-file"; return ;;
     esac
+    if [ "$sub" = worker-start ]; then
+      case "$start_flags" in *" $a "*) DENY="派发选项不能重复"; return ;; esac
+      start_flags="$start_flags$a "
+      case "$a" in
+        --task|--spec|--spec-file)
+          [ -z "$source" ] || { DENY="--task / --spec / --spec-file 只能选一个"; return; }
+          source="$a" ;;
+      esac
+    fi
     k=""
     if [ "$role" = lead ]; then k="$(flag_kind_lead "$sub" "$a")"; fi
     [ -n "$k" ] || k="$(flag_kind "$sub" "$a")"
@@ -90,6 +120,7 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
       "") DENY="orchestration $sub 不能带 $(clean "$a" 40)：$(why_not "$a")"; return ;;
       bool)
         if [ "$a" = --keep-open ]; then keep_open=1; fi
+        if [ "$a" = --json ]; then WT_JSON=1; fi
         FINAL+=("$a"); i=$((i + 1)); continue ;;
     esac
 
@@ -99,6 +130,9 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
     v="${ARGS[$i]}"
     if [ "$k" = file ]; then
       [ "${KIND[$i]}" = F ] || { DENY="$a 的内容没有传过来"; return; }
+      if [ "$sub" = worker-start ] && ! LC_ALL=C grep -q '[^[:space:]]' "$v"; then
+        DENY="派发说明为空"; return
+      fi
       FINAL+=("$a" "$v")          # v 是桥自己刚写好的临时文件，不是容器给的路径
       i=$((i + 1))
       continue
@@ -115,10 +149,15 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
           --from) [ "$v" = "$HANDLE" ] || NOTES="${NOTES}ccbox: 桥去掉了 --from：只能以本终端的身份发信。
 " ;;
         esac ;;
-      text) FINAL+=("$a" "$v") ;;
+      text)
+        if [ "$sub" = worker-start ] && [ "$a" = --spec ] && [[ ! "$v" =~ [^[:space:]] ]]; then
+          DENY="派发说明为空"; return
+        fi
+        FINAL+=("$a" "$v") ;;
       id)
         ok_id "$v" || { DENY="$a 的值不像一个编号"; return; }
         if [ "$a" = --retry-of ]; then has_retry=1; fi
+        if [ "$a" = --retry-request ]; then WT_REPLAY=1; fi
         if [ "$a" = --dispatch ]; then
           # 归属核验和真实命令必须针对同一个派发，不能依赖 CLI 对重复参数的取舍。
           [ -z "$OWN_DISPATCH" ] || { DENY="--dispatch 不能重复"; return; }
@@ -138,7 +177,13 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
         esac
         [ "${#v}" -le 6 ] || { DENY="$a 太大了"; return; }
         FINAL+=("$a" "$v") ;;
+      group)
+        [ -z "$WT_GROUP" ] && [ -n "$v" ] && [ "${#v}" -le 128 ] ||
+          { DENY="--group 不能为空、过长或重复"; return; }
+        WT_GROUP="$v" ;;  # 桥的参数，绝不传给 Orca
       name)
+        [ -z "$WT_NAME" ] || { DENY="--name 不能重复"; return; }
+        WT_NAME="$v"
         case "$v" in
           ''|.*|*[!A-Za-z0-9._-]*) DENY="$a 只能用字母、数字、点、下划线、连字符，不能以点开头"; return ;;
         esac
@@ -154,6 +199,9 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
       idjson)
         [ -n "$v" ] && [ -z "$(printf '%s' "$v" | tr -d 'A-Za-z0-9_.:, "[]-')" ] && [ "${#v}" -le 4000 ] \
           || { DENY="$a 要是任务编号组成的 JSON 数组，例如 [\"task_1\",\"task_2\"]"; return; }
+        if [ "$sub" = worker-start ] && ! printf '%s\n' "$v" | LC_ALL=C grep -Eq '^ *\[ *("[A-Za-z0-9_.:-]+" *(, *"[A-Za-z0-9_.:-]+" *)*)?\] *$'; then
+          DENY="依赖必须是任务编号组成的 JSON 数组"; return
+        fi
         FINAL+=("$a" "$v") ;;
       agent)
         in_list "$v" "$LEAD_AGENTS" || { DENY="只能把活派给装在 ccbox 容器里的 agent：${LEAD_AGENTS}"; return; }
@@ -196,13 +244,23 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
 
   if [ "$sub" = worker-start ]; then   # 只有领导能走到这里
     [ -n "$has_agent" ] || { DENY="worker-start 要用 --agent 指定让谁干（${LEAD_AGENTS}）"; return; }
+    [ -n "$source" ] || { DENY="派发需要 --task / --spec / --spec-file"; return; }
+    if [ -n "$has_retry" ] && [ "$source" != --task ]; then
+      DENY="--retry-of 需要指定 --task"; return
+    fi
     # 新建的工作区不跑仓库自带的 setup 脚本（Orca 会在宿主机上直接执行它）。现有工作区本来就不跑，也不收这个参数
-    if [ "$wt" = new-child ]; then FINAL+=(--setup skip); fi
+    if [ "$wt" = new-child ]; then
+      FINAL+=(--setup skip)
+      if [ -z "$WT_REPLAY" ]; then WT_START=1; fi
+    fi
+    if [ -n "$WT_GROUP" ] && [ -z "$WT_START" ]; then
+      DENY="--group 只用于新派发的 new-child"; return
+    fi
     # Orca 1.4.310：开在新工作区（new-child）的 worker，orca 命令行启动后会自己调一次 keep-open
     # （回执里的 keepOpenByDefault），终端记成 retained/user_requested，干完不会自动关。提醒领导要自己回收
     if [ "$wt" = new-child ] && [ -z "$keep_open" ]; then START_KEPT_DEFAULT=1; fi
     # 没写 --worktree 时明说用领导自己的工作区，不留给 Orca 去选默认值（重试沿用原来那次的工作区，不加）
     if [ -z "$wt" ] && [ -z "$has_retry" ]; then FINAL+=(--worktree current); fi
-    lead_rate_ok || { DENY="派得太快了：${LEAD_WINDOW} 秒里最多起 ${LEAD_MAX} 个 worker。等已经派出去的干完再派"; return; }
+    COUNT_START=1  # 预检完成、实际调用 Orca 前才计入限流
   fi
 }

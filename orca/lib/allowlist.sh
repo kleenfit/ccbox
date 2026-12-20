@@ -142,7 +142,7 @@ LAST_ROLE=worker
 
 is_lead() { [ -f "$PRIV/lead" ] && [ ! -L "$PRIV/lead" ]; }
 
-lead_rate_ok() {   # 没超过频率就记一笔并返回 0
+reserve_start() {   # 只在真正调用 worker-start 前计一次，失败回执也可能已有副作用
   local now t keep="" n=0
   now="$(date +%s)"
   for t in $LEAD_STARTS; do
@@ -190,6 +190,7 @@ flag_kind_lead() {   # $1 子命令，$2 参数名。领导多出来的参数；
     "worker-start --model") echo model ;;
     "worker-start --worktree") echo "enum:current,new-child" ;;
     "worker-start --name") echo name ;;
+    "worker-start --group") echo group ;;
 
     "worker-show --dispatch"|"worker-read --dispatch"|"worker-stop --dispatch"|"worker-list --run"|"dispatch-show --task") echo id ;;
     "worker-release --dispatch"|"worker-keep-open --dispatch") echo id ;;

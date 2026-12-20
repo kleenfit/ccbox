@@ -89,12 +89,28 @@ handle() {   # 处理一行请求
     own_check "$OWN_DISPATCH" || DENY="$OWN_WHY"
     is_lead || DENY="任命已撤销，拒绝操作 worker"
   fi
+  if [ -z "$DENY" ] && [ -n "$WT_START" ]; then
+    prepare_group
+  fi
+  if [ -z "$DENY" ] && [ -n "$COUNT_START" ]; then
+    if ! is_lead; then
+      DENY="领导任命已撤销，未派发"
+    elif ! reserve_start; then
+      DENY="派得太快了：${LEAD_WINDOW} 秒里最多起 ${LEAD_MAX} 个 worker。等已经派出去的干完再派"
+    fi
+  fi
   if [ -n "$DENY" ]; then
     # 未通过策略的输入可能夹带自由文本，详情只回给调用者。
     log "拒绝 #$id 策略检查未通过（$n 个参数）"
     reply_deny "$id" "$DENY"
+  elif [ -n "$WT_MANAGE" ]; then
+    worktree_helper manage "${ARGS[@]:1}" > "$PRIV/out" 2> "$PRIV/err"
+    RC=$?
+    log "工作树请求 #$id → 退出码 $RC"
+    reply "$id" "$RC" || return 1
   else
     run_orca
+    if [ "$WT_START" = grouped ]; then finish_group; fi
     log "放行 #$id $(describe "${FINAL[@]}") → 退出码 $RC"
     case "$OWN_SUB" in
       worker-stop|worker-release)

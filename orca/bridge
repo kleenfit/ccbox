@@ -101,7 +101,7 @@ print(v)' "$1" "$2" 2>/dev/null)" || return 1
 # 保持 jget 在入口，现场检查和离线验证器都会提取、核对同一段函数的 SHA-256。
 unset CDPATH
 modules="$(cd "$(dirname "$0")" && pwd -P)/lib" || exit 2
-for component in allowlist policy execute lifecycle session protocol; do
+for component in allowlist policy execute lifecycle session worktrees protocol; do
   file="$modules/$component.sh"
   if [ -L "$modules" ] || [ -L "$file" ] || [ ! -f "$file" ]; then
     log "拒绝加载桥接模块 $component"
@@ -135,6 +135,7 @@ remove_private_files() {
   rm -f "$PRIV/own-w.json" "$PRIV/own-r.json" "$PRIV/main.out" "$PRIV/main.err" 2>/dev/null
   # 临时目录由桥自己收掉：从 Orca 启动时 ccbox 已经 exec 成了 docker，没有别人来收。
   # 只删自己放进去的文件，再删空目录；目录里要是有别的东西，rmdir 会失败，就留着。
+  rm -f "$PRIV/group-start" "$PRIV/group-check" 2>/dev/null
   rm -f "$PRIV/cid" "$PRIV/timedout" "$PRIV/pid" "$PRIV/info" "$PRIV/lead" 2>/dev/null
   rmdir "$PRIV" 2>/dev/null
   log "桥退出"

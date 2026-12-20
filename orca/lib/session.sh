@@ -5,6 +5,7 @@ SESSION_MODE="${4:-}"
 SESSION_PARENT="$PPID"
 SESSION_RUNTIME=""
 SESSION_INSTANCE=""
+SESSION_TREE=""
 
 # 读取本会话或原 Worker 的终端元数据。终端预览只留在宿主的私有目录。
 terminal_identity() {
@@ -16,6 +17,9 @@ terminal_identity() {
     pty="$(jget "$t" result.terminal.ptyId)" &&
     incarnation="$(jget "$t" result.terminal.incarnationId)" && ok_id "$incarnation" || return 1
   PROBE_INSTANCE="$pty:$incarnation"
+  if [ -z "$SESSION_RUNTIME" ] && [ "$1" = "$HANDLE" ]; then
+    SESSION_TREE="$(jget "$t" result.terminal.worktreeId)" || SESSION_TREE=""
+  fi
 }
 
 terminal_status_is() {
