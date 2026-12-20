@@ -1,0 +1,23 @@
+*
+!Dockerfile
+!image/bin/dev-init.sh
+!image/bin/entrypoint.sh
+!image/bin/guide.py
+!image/bin/init-firewall.sh
+!image/policy/container-AGENTS.md
+!image/policy/guide.md
+!image/policy/managed-settings.json
+!image/seed/CLAUDE.md
+!image/seed/agy-settings.json
+!image/seed/codex-config.toml
+!image/seed/settings.json
+!image/trust/agy-trust.py
+!image/trust/claude-trust.py
+!image/trust/codex-trust.py
+!image/trust/cursor-trust.py
+
+# Explicit local-only exclusions even if the allowlist expands.
+.archive
+.testing
+.worktrees
+local-notes
