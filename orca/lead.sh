@@ -36,6 +36,11 @@ lead_set() {   # $1 会话的目录，$2 = on / off / toggle
     say "dry-run：领导权限 $how，未修改会话 $proj"
     return 0
   fi
+  if [ -f "$d/team-id" ]; then
+    owner_team legacy "$d" "$how"
+    return
+  fi
+  [ ! -e "$d/team-managed" ] || die "此会话尚未完成身份核实，不能按编号任命"
   [ ! -L "$d/lead" ] || die "任命标记不能是符号链接"
   if [ "$how" = on ]; then
     : > "$d/lead"
@@ -46,8 +51,22 @@ lead_set() {   # $1 会话的目录，$2 = on / off / toggle
   fi
 }
 
+owner_team() {
+  [ -z "$DRYRUN" ] || { say "dry-run：不修改组织权限"; return 0; }
+  /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/org_cli.py" owner "$@"
+}
+
 cmd_lead() {
   local a i off="" pick="" ans
+  if [ "${#PASS[@]}" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    owner_team ui
+    return
+  fi
+  case "${PASS[0]:-}" in
+    list|appoint|link|unlink|audit|defaults|close|profile|requests|resolve)
+      owner_team "${PASS[@]}"
+      return ;;
+  esac
   for a in "${PASS[@]}"; do
     case "$a" in
       --off) off=1 ;;

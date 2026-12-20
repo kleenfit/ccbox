@@ -131,6 +131,9 @@ orca_bridge() {   # $1 = run / shell。往 ARGS 里加挂载，并在后台启�
   trap 'exit 129' HUP
   trap 'exit 143' TERM
   session_mounts "$1" "$shim" "$bin"
+  if [ -n "${CCBOX_TEAM_BOOT:-}" ] && [ "${#launch_prefix[@]}" -eq 0 ]; then
+    die "独立启动缺少宿主放行程序"
+  fi
   ARGS+=(--cidfile "$ORCA_PRIV/cid")
   # 这个会话的基本情况，给 ccbox lead 列清单用；--lead 就是启动时直接任命
   printf '%s\n' "$AGENT" "$PROJ" "$ORCA_TERMINAL_HANDLE" "$(date '+%m-%d %H:%M')" > "$ORCA_PRIV/info" 2>/dev/null || true
@@ -163,6 +166,7 @@ orca_bridge() {   # $1 = run / shell。往 ARGS 里加挂载，并在后台启�
   # 留在前台进程组里就可能被当成那个 shell。disown：它的结束不归这个脚本管，也不要任何提示。
   if [ "$TTY" = -it ]; then interactive="$1"; fi
   set -m 2>/dev/null || true
+  CCBOX_TEAM_MANUAL="$MANUAL" CCBOX_TEAM_ISOLATED="$ISOLATED" \
   CCBOX_ORCA_COMMON="${GIT_COMMON:-}" CCBOX_ORCA_BIN="$bin" CCBOX_ORCA_LOG="$logdir/bridge.log" CCBOX_ORCA_LEAD_AGENTS="$ORCA_LEAD_AGENTS" \
     "$bridge" "$ORCA_PRIV" "$PROJ" "$note" "$interactive" </dev/null >/dev/null 2>&1 &
   ORCA_BRIDGE_PID=$!

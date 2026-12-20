@@ -8,7 +8,8 @@
 # 改这个文件时别破坏下面几条：
 #   1. 容器发来的东西只当文字处理：不 eval，不拼命令行。委派目录仅在已核实的业务根下逐级检查。
 #      --body-file 这类参数的文件内容由容器里的替身读好发过来，这里存成自己的临时文件再交给 orca。
-#   2. 默认拒绝：子命令、参数名、参数值都要在下面的表里对得上才放行。
+#   2. 默认拒绝。team 由宿主独立鉴权。只有 Owner 授予的 OD 可通过 full 使用宿主原生 CLI。
+#      以下限制适用于普通编排请求，无法限制已获完整宿主信任的 OD。
 #   3. 只以本终端的身份说话：--from、--to 一律去掉（worker 的信默认发给自己的 coordinator），
 #      --terminal 只能是本终端自己的 handle。
 #   4. 不转发会一直等着的命令（--wait、--resume）。一次只跑一条，每条有超时。
@@ -114,11 +115,16 @@ done
 # ------------------------------------------------------------------ 连接容器
 EXEC_PID=""
 CUR_OPID=""
+TEAM=""
+team_tool() {
+  /usr/bin/python3 -ISB -X utf8 "$modules/org_cli.py" "$@"
+}
 cleanup() {
   trap ":" TERM HUP INT
   exec 7>&- 8<&-
   [ -z "$CUR_OPID" ] || kill "$CUR_OPID" 2>/dev/null
   [ -z "$EXEC_PID" ] || kill "$EXEC_PID" 2>/dev/null
+  if [ -n "$TEAM" ] && [ -f "$PRIV/team-id" ]; then team_tool leave "$PRIV"; fi
   if [ -n "$SESSION_RUNTIME" ] && is_lead; then
     # 关闭 PTY 时，Orca 可能在原进程退出前终止其余前台进程。
     # 将一次性核验和目录清理一起交接，退出钩子本身不等待 Docker。
@@ -130,6 +136,7 @@ cleanup() {
   fi
 }
 remove_private_files() {
+  rm -f "$PRIV/team-ready" "$PRIV/team-id" "$PRIV/team-managed" "$PRIV/team-unread"
   rm -f "$PRIV/to" "$PRIV/from" "$PRIV/out" "$PRIV/err" "$PRIV"/f.[0-9]* 2>/dev/null
   rm -f "$PRIV/terminal.json" "$PRIV/release.json" 2>/dev/null
   rm -f "$PRIV/own-w.json" "$PRIV/own-r.json" "$PRIV/main.out" "$PRIV/main.err" 2>/dev/null
@@ -203,6 +210,23 @@ while [ "$tries" -lt 300 ]; do
 done
 [ -n "$connected" ] || { log "连不上容器里的 orca 替身"; exit 1; }
 log "已连上容器 ${CID:0:12}"
+if [ -f "$PRIV/mounts.json" ] && [ -n "$SESSION_RUNTIME" ] && [ -n "$SESSION_TREE" ] &&
+   [ -n "$SESSION_MODE" ] && [ -n "${CCBOX_ORCA_COMMON:-}" ]; then
+  : > "$PRIV/team-managed"
+  TEAM=1
+  if [ -n "${CCBOX_TEAM_BOOT:-}" ]; then
+    : > "$PRIV/team-ready"
+    for ((i=0; i<300; i++)); do
+      [ ! -f "$PRIV/team-id" ] || break
+      sleep .1
+    done
+    [ -f "$PRIV/team-id" ] || { log "独立启动未确认"; exit 1; }
+  elif ! team_tool join "$PRIV" "$SESSION_RUNTIME" "$SESSION_INSTANCE" "$SESSION_TREE" "${CCBOX_TEAM_MANUAL:-}"; then
+    rm -f "$PRIV/lead"
+    log "未建立职级身份，仅保留普通 Worker 原生汇报"
+    TEAM=""
+  fi
+fi
 
 # 一直等容器里发来的请求。每隔一阵没有请求就看一眼容器还在不在：从 Orca 启动时 ccbox 已经
 # exec 成了 docker，没有别人来停这个桥，它得自己发现容器没了。

@@ -1,6 +1,9 @@
 # shellcheck shell=bash
 reply() {   # $1 请求编号，$2 退出码；正文取自 $PRIV/out、$PRIV/err
   local o e
+  if [ -n "${TEAM:-}" ] && [ -f "$PRIV/team-unread" ]; then
+    printf '\nccbox: 有职级通知或团队信件，请用 orca team inbox 查收。\n' >> "$PRIV/err"
+  fi
   o="$(head -c "$MAX_OUT" "$PRIV/out" 2>/dev/null | b64e)"
   e="$(head -c "$MAX_OUT" "$PRIV/err" 2>/dev/null | b64e)"
   printf '%s %s O:%s E:%s\n' "$1" "$2" "$o" "$e" >&7 2>/dev/null
@@ -84,6 +87,31 @@ handle() {   # 处理一行请求
     i=$((i + 1))
   done
 
+  if [ "${ARGS[0]}" = team ] || [ "${ARGS[0]}" = full ]; then
+    if [ -z "${TEAM:-}" ] || [ "$f" != 0 ]; then
+      reply_deny "$id" "需要本地独立身份，仅接受文字参数"
+      return
+    fi
+    team_tool "${ARGS[0]}" "$PRIV" "${ARGS[@]:1}" > "$PRIV/out" 2> "$PRIV/err"
+    RC=$?
+    log "组织请求 #$id → 退出码 $RC"
+    reply "$id" "$RC"
+    return
+  fi
+  if [ -n "${TEAM:-}" ]; then
+    if ! team_tool begin "$PRIV" "${ARGS[@]}" > "$PRIV/out" 2> "$PRIV/err"; then
+      reply "$id" 126
+      return
+    fi
+  fi
+  handle_native "$id" "$n"
+  local handled=$?
+  if [ -n "${TEAM:-}" ]; then team_tool end "$PRIV" || return 1; fi
+  return "$handled"
+}
+
+handle_native() {
+  local id="$1" n="$2" deferred=""
   policy
   if [ -z "$DENY" ] && [ -n "$OWN_SUB" ]; then
     own_check "$OWN_DISPATCH" || DENY="$OWN_WHY"
@@ -112,6 +140,16 @@ handle() {   # 处理一行请求
     # 未通过策略的输入可能夹带自由文本，详情只回给调用者。
     log "拒绝 #$id 策略检查未通过（$n 个参数）"
     reply_deny "$id" "$DENY"
+  elif [ -n "${TEAM:-}" ] && [ "${FINAL[0]:-}" = orchestration ] && [ "${FINAL[1]:-}" = run-list ] &&
+       [ "${FINAL[2]:-}" != --help ]; then
+    local run_opts=() pos
+    for ((pos=2; pos<${#FINAL[@]}; pos++)); do
+      case "${FINAL[$pos]}" in
+        --cursor|--limit) run_opts+=("${FINAL[$pos]}" "${FINAL[$((pos+1))]}"); pos=$((pos+1)) ;;
+      esac
+    done
+    team_tool runs "$PRIV" "${run_opts[@]}" > "$PRIV/out" 2> "$PRIV/err"
+    reply "$id" "$?" || return 1
   elif [ -n "$WT_MANAGE" ]; then
     worktree_helper manage "${ARGS[@]:1}" > "$PRIV/out" 2> "$PRIV/err"
     RC=$?

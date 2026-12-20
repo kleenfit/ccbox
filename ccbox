@@ -15,6 +15,7 @@
 #   shell        在容器里开一个 bash（排查问题用）
 #   ps           列出 ccbox 的容器
 #   lead         （Orca）任命或撤销领导，见下面 Orca 一节
+#   manual       （Orca）Owner 手动新开会话，采用 lead 页面保存的默认职级
 #   uninstall    卸载
 #
 # 选项（放在子命令前后都行）
@@ -39,7 +40,8 @@
 #   从 Orca 启动的容器带着 ccbox.orca.terminal=<Orca 终端编号> 标签：领导回收 worker 时，桥靠它确认容器已退出。
 #   领导：要让某个会话能派活（建任务、让 Orca 新开装在容器里的 agent 去干、看它的输出、停掉它），
 #   得由你任命。启动时加 --lead；或者之后在 Mac 的普通终端里运行 ccbox lead：它列出会话，
-#   输入编号就在 worker 和领导之间切换，回车结束。也可以一步到位：ccbox lead <编号> 任命，
+#   用方向键选择，Tab 调整职级，O 切换 Director 的完整权限，Enter 确认，S 设置默认值。
+#   也可以一步到位：ccbox lead <编号> 任命，
 #   ccbox lead --off [编号] 撤销。容器里的 agent 自己任命不了。
 #
 # 其他 agent
@@ -90,6 +92,7 @@ load_module lib/commands.sh
 
 # ---- 解析参数
 SUB=""
+MANUAL=""
 NET="web"
 ISOLATED=""
 LEAD=""
@@ -97,7 +100,11 @@ RO=()
 RW=()
 PASS=()
 while [ $# -gt 0 ]; do
+  if [ "$SUB" = lead ] && [ "$1" != --lead ]; then PASS+=("$@"); break; fi
   case "$1" in
+    manual)
+      if [ -z "$SUB" ] && [ "${#PASS[@]}" -eq 0 ]; then MANUAL=manual; else PASS+=("$1"); fi
+      shift ;;
     --) shift; PASS+=("$@"); break ;;
     -r|--ro) [ $# -ge 2 ] || die "$1 后面要跟一个目录"; RO+=("$2"); shift 2 ;;
     -w|--rw) [ $# -ge 2 ] || die "$1 后面要跟一个目录"; RW+=("$2"); shift 2 ;;
@@ -117,6 +124,11 @@ while [ $# -gt 0 ]; do
 done
 
 set_agent
+if [ -n "$MANUAL" ]; then
+  [ -z "$SUB$LEAD" ] && [ "${#PASS[@]}" -eq 0 ] && [ -t 0 ] && [ -t 1 ] &&
+    [ -n "${ORCA_TERMINAL_HANDLE:-}" ] && [ "$NET" != strict ] && [ -z "${CCBOX_TEAM_BOOT:-}" ] ||
+    die "manual 仅供 Owner 在本地 Orca 交互终端新开会话，不接受恢复或代理参数"
+fi
 if [ -n "$LEAD" ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && [ "$SUB" != lead ]; then
   say "--lead 只在 Orca 的终端里有用（这里没有接 Orca），这次按普通会话启动"
   LEAD=""

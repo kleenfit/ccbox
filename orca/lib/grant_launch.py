@@ -63,7 +63,13 @@ def main(priv, project, common, term, agent, mode, shim, binary, count, *args):
     mounts = args[1::2]
     launch = dict(project=project, terminal=term, agent=agent, mode=mode, common=common,
                   shims={dest: shim for dest in ("/usr/local/bin/orca", binary)})
-    result = offer(common, dict(launch, mounts=mounts, readonly=explicit)) if mode == "run" else None
+    ticket = os.environ.get("CCBOX_TEAM_BOOT")
+    result = None
+    if ticket:
+        from org_spawn import ticket_mounts
+        key, mounts = ticket_mounts(Path(ticket), launch, mounts, explicit, priv)
+    elif mode == "run":
+        result = offer(common, dict(launch, mounts=mounts, readonly=explicit))
     if result is not None:
         require(isinstance(result, dict) and result, "委派回执无效")
         require("error" not in result, "本次派发无法确认目录授权")
@@ -79,12 +85,12 @@ def main(priv, project, common, term, agent, mode, shim, binary, count, *args):
         launch["snapshot"] = snapshot(project, mounts)
         save(Path(priv) / "mounts.json", launch)
     except (OSError, Refused):
-        if result:
+        if result or ticket:
             raise
         # A non-delegated session remains usable on legacy layouts. Without
         # this host record it can never grant directories, even if appointed.
         print("ccbox: 未记录可核验的启动挂载，本会话禁用目录委派", file=sys.stderr)
-    if result:
+    if result or ticket:
         print(key, *mounts, sep="\n")
 
 

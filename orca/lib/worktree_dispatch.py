@@ -39,15 +39,20 @@ def persist(host, data):
 
 
 def target(host, key):
-    row = host.show(key)
     require(key != host.tree, "本会话所在树请显式使用 current")
+    return checkout_identity(host, key)
+
+
+def checkout_identity(host, key):
+    row = host.show(key)
     check_heads(host, None)
     root = directory(Path(row["path"]))
     branch = row["branch"]
     require(head(host, branch) == host.rows[key]["head"], "工作树 HEAD 与本地分支不一致")
     # Include hidden checkouts too. A Git --force checkout can otherwise defeat branch exclusion.
     matches = 0
-    for admin in [host.common, *directory(host.common / "worktrees").iterdir()]:
+    admins = host.common / "worktrees"
+    for admin in [host.common, *(directory(admins).iterdir() if os.path.lexists(admins) else [])]:
         if git_line(directory(admin) / "HEAD").casefold() == ("ref: " + branch).casefold():
             require(not os.path.lexists(admin / "locked"), "目标 Git 工作树已锁定")
             matches += 1
@@ -97,8 +102,15 @@ def idle(host, tree):
             for item in items:
                 require(not item.get("agentIdentity"), "存在 Agent 终端。" + BUSY)
                 require(item["worktreeId"] == tree["id"] and item["worktreePath"] == tree["path"]
-                        and item["executionHostId"] == "local" and item["connected"] is True
-                        and item["orphaned"] is False and item.get("verdict", "live") == "live",
+                        and item["executionHostId"] == "local" and item["orphaned"] is False,
+                        "目标存在无法核实的终端")
+                # 1.4.313 keeps a display-only tab after an exec'd foreground
+                # process exits. Keep its handle in the exclusion set. It cannot
+                # stand in for proof that a particular Dispatch has been released.
+                empty = (item.get("verdict") == "exited" and item["connected"] is False
+                         and item.get("writable") is False and item["ptyId"] is None
+                         and item["incarnationId"] is None)
+                require(empty or (item["connected"] is True and item.get("verdict", "live") == "live"),
                         "目标存在无法核实的终端")
                 handles.append(token(item["handle"]))
         else:
@@ -178,9 +190,24 @@ def observe(host, dispatch, record, *, new=False, closing=False, op=None, info=N
     run, task = token(d["runId"]), token(d["taskId"])
     own_run(host, run)
     term = token(r["terminalHandle"])
+    # A stop before readiness can leave both assignee fields null. This is
+    # admissible ONLY for archiving a known, released failure, never for
+    # acquiring control of a terminal or a follow-up Dispatch.
+    unassigned = op == "retire" and d.get("assigneeHandle") is None
+    if unassigned:
+        require(new and closing and record["dispatch"] == dispatch and not record.get("grant")
+                and d["assigneeHandle"] is None and d["processIncarnation"] is None
+                and clean(d["capabilityRevokedAt"]) and d["lastFailure"] == "stopped"
+                and d["followUpOf"] is None and r["releaseError"] is None
+                and d["status"] == "failed" and w["state"] == "stopped" and w["stage"] == "process_stopped"
+                and r["ownershipState"] == r["releaseState"] == "released" and clean(r["releaseCompletedAt"])
+                and r["originDispatchId"] == dispatch and r["priorOwnerDispatchIds"] == []
+                and r["worktreeId"] == tree["id"] and r["endpointId"] == w["runtimeEpoch"] == host.runtime)
+        confirm_exit(host, r)
+        require(term not in idle(host, tree))
     require(d["id"] == w["dispatchId"] == r["ownerDispatchId"] == dispatch
-            and d.get("assigneeHandle", term) == term
-            and d.get("processIncarnation", r["endpointIncarnation"]) == r["endpointIncarnation"]
+            and (unassigned or (d.get("assigneeHandle", term) == term
+                 and d.get("processIncarnation", r["endpointIncarnation"]) == r["endpointIncarnation"]))
             and d.get("retryOfDispatchId") == record.get("retry")
             and d.get("followUpOf") == record.get("previous")
             and w["worktreeId"] == r.get("worktreeId", tree["id"]) == tree["id"]
@@ -190,6 +217,9 @@ def observe(host, dispatch, record, *, new=False, closing=False, op=None, info=N
             and not info.get("server") and not info.get("coordinatedFrom")
             and info["observation"].get("terminalHandle", term) == term, "派发或终端归属不符")
     released = closed(host, info)
+    if unassigned:
+        require(released)
+        record = dict(record, neverAssigned=True)
     require(not record.get("released") or released, "已结束的派发不能恢复控制权")
     status = info["observation"]["status"]
     retained = (r["ownershipState"] == "owned" and r["releaseState"] == "retained"
@@ -269,10 +299,14 @@ def verify(host, value, dispatch):
         return dict(verified=True, dispatchId=dispatch, state="failed", worktreeId=key,
                     selector=selector(record["tree"]), granted=False, terminalExited=True)
     record, state = observe(host, dispatch, record, new=pending,
-                            closing=not pending or record.get("dispatch") == dispatch)
+                            closing=not pending or record.get("dispatch") == dispatch,
+                            op="retire" if pending and record.get("dispatch") == dispatch else None)
     if pending:
         del data["pending"][key]
-    data["workers"][dispatch] = record
+    if record.get("neverAssigned"):
+        data.setdefault("failedStarts", {})[dispatch] = record
+    else:
+        data["workers"][dispatch] = record
     persist(host, data)
     return dict(verified=True, dispatchId=dispatch, state=state, runId=record["run"],
                 worktreeId=key, selector=selector(record["tree"]), released=record["released"])

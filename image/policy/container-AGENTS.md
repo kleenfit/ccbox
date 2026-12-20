@@ -45,3 +45,11 @@
     - 原挂载外新增的工作区可能不可见，主仓内部嵌套的工作树可能可写。不要与员工同时写同一棵树。验收时核对汇报和提交（`git log <分支>`、`git show`、`git diff`）。
     - 十分钟里最多起 6 个 worker。
   - `orca` 提示「没有连到 Orca」，或者根本没有这个命令：这个会话不是从 Orca 启动的，Orca 相关的操作请用户在宿主机做。
+
+## ccbox 职级和独立任务
+
+- 有 Orca 桥时用 `orca team me` 核对职级、当前主管和任务，用 `orca team inbox` 查收通知。未注册的旧会话继续用原来的流程。不要根据名字、目录、侧栏、最初的创建者、原生 Coordinator 或旧消息推断权限。
+- 有原生 Task 和 Dispatch 时，继续用原生任务说明、`worker_done` 及原派发的释放流程。待交接时保留会话和成果，等 Owner 核实。不要重复派发或自行关闭。
+- 若 `team me` 中有独立 job，用 `orca team progress "进展"` 和 `orca team complete "交付与验证结果"`。独立任务的信件用 `orca team send 会话ID "正文" 请求号`，回复用 `orca team reply 会话ID 原信ID "正文"`。通信权限只允许交流。撤权后停止，不能改走其他通道。
+- 有管理权时用 `orca team list` 核对当前下级。需要保留晋升能力时，选择同仓空闲实例执行 `orca team start --request 唯一编号 --agent codex --worktree 实例选择器 --role worker --spec "任务"`。按需加 -r 或 -w。结果不明时用 `orca team receipt 原请求号`。验收后依次用 `orca team accept 会话ID` 和 `orca team close 会话ID`，后者也会关闭仍直属的团队。
+- 只有 Owner 可开启 O_Director。完整 Orca 涉及宿主权限，只在明确获准的范围内使用，不用它绕过普通工作流的限制。
