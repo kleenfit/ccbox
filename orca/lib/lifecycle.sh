@@ -61,7 +61,7 @@ own_check() {   # $1 = 派发编号。0 = 它所在的 Run 由本终端协调；
       OWN_WHY="用户在 Orca 里选择保持打开，拒绝停止这个 worker"
       return 1
     fi
-    # 已完成的派发按原样交给 Orca 返回 no-op。运行中的派发必须确实拥有终端。
+    # 已结算的派发仍可能递归停止后代。组织桥在 begin 和 stop-issue 拦截，不能用停止来探测。
     case "$OWN_STATE" in
       succeeded|failed|abandoned) ;;
       stopped)
@@ -146,7 +146,7 @@ release_after_stop() {
     identity_changed) [ -z "$ids" ] && original_terminal_exited || return 1 ;;
     *) return 1 ;;
   esac
-  check_binding supplement "$OWN_DISPATCH" && is_lead || return 1
+  check_binding supplement "$OWN_DISPATCH" && is_lead && stop_check supplement || return 1
   orca_json "$PRIV/release.json" orchestration worker-release --dispatch "$OWN_DISPATCH" --json --full
   [ "$RC" -eq 0 ] || return 1
   container_note "派发已停止，已追加一次 worker-release，正在核对终端和容器。"
@@ -179,8 +179,46 @@ closed_terminal() {
   esac
 }
 
+# Commit the exact terminal and container we just checked before any mutation.
+prepare_stop() {
+  case "$OWN_SUB" in worker-stop|worker-release) ;; *) return 0 ;; esac
+  if [ -z "${TEAM:-}" ]; then
+    [ ! -f "$PRIV/team-managed" ] && return 0
+    OWN_WHY="未登记当前任命，禁止回收"
+    return 1
+  fi
+  if ! team_tool stop-issue "$PRIV" "$OWN_SUB" "$OWN_DISPATCH" "$OWN_TERM" "$OWN_RESOURCE" \
+      "$OWN_INSTANCE" "$OWN_PRE_IDS" > "$PRIV/err" 2>&1; then
+    OWN_WHY="停止范围未核实，未执行。$(head -c 512 "$PRIV/err")"
+    return 1
+  fi
+  FINAL=(orchestration "$OWN_SUB" --dispatch "$OWN_DISPATCH" --environment local --json --full)
+}
+
+stop_check() {
+  [ -n "${TEAM:-}" ] || return 0
+  team_tool stop-check "$PRIV" "$1" > "$PRIV/err" 2>&1 || {
+    container_note "回收待复核。$(head -c 512 "$PRIV/err") 请 Owner 执行 ccbox lead stop-check $(cat "$PRIV/team-id")，勿重试。"
+    CONFIRM_RC=75
+    return 1
+  }
+}
+
 CONFIRM_WAIT="${CCBOX_ORCA_CONFIRM_WAIT:-20}"
 confirm_worker_container() {
+  if [ -n "${TEAM:-}" ]; then
+    if [ "$RC" != 0 ]; then
+      CONFIRM_RC=75
+      container_note "原请求回执不明。请 Owner 执行 ccbox lead stop-check $(cat "$PRIV/team-id")，勿重试。"
+      return 0
+    fi
+    stop_check receipt || return 0
+  fi
+  confirm_primary_container
+  stop_check "$CONFIRM_RC" || return 0
+}
+
+confirm_primary_container() {
   local st obs ids owner why i=0 stop_rc=0 attempted=0 w="$PRIV/own-w.json"
   if [ "$RC" != 0 ]; then
     container_note "Orca 回收命令未成功，未主动停止容器。"
@@ -285,7 +323,7 @@ confirm_worker_container() {
     return 0
   fi
   if ! check_binding fence "$OWN_DISPATCH" || ! ids="$(docker_ids "$OWN_TERM")" ||
-     [ "$ids" != "$OWN_PRE_IDS" ] || ! is_lead; then
+     [ "$ids" != "$OWN_PRE_IDS" ] || ! is_lead || ! stop_check docker; then
     container_note "停止前无法确认唯一的原容器，未执行 docker stop。"
     return 0
   fi

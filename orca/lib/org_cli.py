@@ -8,8 +8,11 @@ import time
 
 sys.path.append(str(Path(__file__).resolve().parent))
 import org_policy as policy
+import org_mail
+import org_stop
+import org_review
 import org_recovery as recovery
-from org_state import (ROOT, DEFAULTS, SESSION, Local, badge, change, commit, current, join,
+from org_state import (ROOT, DEFAULTS, SESSION, Local, badge, change, commit, current, join, eligible,
                        leave, locked, public, stale, validate_defaults, verify)
 from worktree_dispatch import LABELS, docker, own_run
 from worktree_host import Refused, read, require, token
@@ -153,6 +156,13 @@ def operate(s, actor, args):
     if cmd == "audit" and not a:
         return policy.audit(s, actor)[-100:]
     if actor is None:
+        if cmd=="handover" and len(a)==1:
+            import org_handover
+            return org_handover.inspect(s,a[0])
+        if cmd=="stop-check" and len(a)==1:
+            return org_stop.reconcile(s,a[0])
+        if cmd=="transfer-mail" and len(a)==3:
+            return org_mail.transfer(s,*a)
         if cmd == "recovery" and a in ([],["--all"]):
             return recovery.inventory(s,bool(a))
         if cmd == "recover" and (len(a)==1 or (len(a)==3 and a[1]=="--codex-isolation")):
@@ -192,6 +202,11 @@ def operate(s, actor, args):
             return s["profiles"].get(a[0], [])
         raise ValueError("无法识别的 Owner 请求")
     row = s["sessions"][actor]
+    if cmd in ("continue","continue-check"):
+        import org_continue
+        return org_continue.handle(s,row,a,check=cmd=="continue-check")
+    if cmd == "review":
+        return org_review.review(s,row,a)
     if cmd == "me" and not a:
         return public(row)
     if cmd == "list" and not a:
@@ -236,47 +251,55 @@ def operate(s, actor, args):
 
 def gate(s, r, args):
     """Serialize managed starts, native reads and destructive dispatches against transfers."""
+    org_stop.require_free(r)
     require(r["status"]=="active" and not r.get("busy"), "会话已冻结或操作未决")
-    host = verify(r, r["role"] != "worker")
+    host = verify(r, True)
+    if r["role"]!="worker" and not (args[:1]==["orchestration"] and len(args)>1
+            and args[1] in ("check","reply","run-current","run-list","run-show","brief")):
+        eligible(s,r)
+    if r.get("fixed") and args[:2] in (["orchestration","worker-start"],["orchestration","task-create"]):
+        require(r.get("reader"),"固定团队 Leader 请先 run-create 创建独立的下级 Run")
     if args[:1]==["orchestration"] and len(args)>1:
         sub = args[1]
+        org_mail.begin(s, r, host, args)
         def flag(name):
             require(args.count(name) <= 1, "参数不能重复")
             return args[args.index(name)+1] if name in args else None
-        if sub in ("worker-stop", "worker-release"):
-            # Native stop can recurse into helpers even after their parent
-            # has settled. Never use a stale creator chain as a substitute
-            # for current custody during a pending handoff.
-            require(not any(t["native"] and t.get("pending") and t["status"]=="active"
-                            and t["runtime"]==r["runtime"] and t["manager"]==r["id"]
-                            for t in s["sessions"].values()), "有原生下属待交接，请先核实关闭链")
         dispatch = flag("--dispatch") or flag("--retry-of")
         if flag("--to") and flag("--to").startswith("dispatch:"):
             dispatch = flag("--to")[9:]
         if dispatch and sub in ("worker-show","worker-read","worker-stop","worker-release",
                                 "worker-keep-open","worker-start","send"):
             info = host.call("orchestration","worker-show","--dispatch",token(dispatch),"--full")
-            require(info["dispatch"]["id"]==dispatch)
+            require(info["dispatch"]["id"]==dispatch and r.get("reader")
+                    and info["dispatch"]["runId"]==r["reader"]["id"], org_mail.STALE)
             own_run(host, info["dispatch"]["runId"])
             resource = info.get("terminalResource") or {}
             term = info["worker"].get("agentTerminalHandle")
+            matched = False
             for other in s["sessions"].values():
                 if (other["status"]=="active" and other["runtime"]==r["runtime"]
                         and other["term"] in (term, resource.get("terminalHandle"))):
                     require(other["native"] and other["manager"]==r["id"]
                             and (not other.get("pending") or sub in ("worker-show","worker-read")),
                             "原生下属已转出或待交接")
-                    # A terminal handle can be reused. A native follow-up must
-                    # still own this exact endpoint and name its prior owner.
+                    # A retained terminal is not a capability to adopt a
+                    # follow-up. Only a confirmed continuation can rotate it.
                     original = other["custody"]["dispatch"]
-                    require(term == resource["terminalHandle"] == other["term"]
+                    require(resource and term == resource["terminalHandle"] == other["term"]
                             and resource["endpointId"] == other["runtime"]
                             and resource["endpointIncarnation"] == other["instance"]
                             and resource["worktreeId"] == other["tree"]
                             and resource["ownerDispatchId"] == info["worker"]["dispatchId"] == dispatch
-                            and (dispatch == original or original in resource["priorOwnerDispatchIds"]),
+                            and dispatch == original
+                            and other["custody"].get("generation")==r["reader"]["generation"]
+                            and other.get("continuedFrom",[]) == resource["priorOwnerDispatchIds"],
                             "原生下属终端实例或派发归属已变")
-                    verify(other)
+                    verify(other,True)
+                    matched = True
+            require(matched or sub in ("worker-show","worker-start"), "未确认本届任命的在职员工")
+            if sub in ("worker-stop","worker-release"):
+                org_stop.begin(s,r,host,sub,dispatch,info,args)
         run = flag("--run") or (flag("--id") if sub=="run-show" else None)
         if run and r["role"]!="worker":
             own_run(host, run)
@@ -284,12 +307,13 @@ def gate(s, r, args):
             require(r.get("custody") and r["custody"]["dispatch"] == dispatch,
                     "只能读取本次派发说明")
         if sub in ("worker-list","task-list","dispatch-show") and not run:
+            require(r.get("reader"), "请先创建本人的 Run")
             bound = host.call("orchestration","run-current","--from",r["term"],"--full")["run"]
             require(bound and bound["coordinator_handle"] == r["term"], "请先创建或指定本人的 Run")
-            if sub=="dispatch-show":
-                tasks=host.call("orchestration","task-list","--run",bound["id"],"--full")
-                require(any(t["id"]==flag("--task") and t["run_id"]==bound["id"]
-                            for t in tasks["tasks"]), "任务不属于当前 Run")
+        if sub=="dispatch-show" or (sub=="task-update" and flag("--id")):
+            require(r.get("reader") and (flag("--id") if sub=="task-update" else flag("--task"))
+                    in org_review.tasks(host,r,r["reader"]["id"]), "任务不属于当前 Run")
+        org_review.guard(s,r,host,args)
     require((Path(r["priv"])/"lead").is_file() == (r["role"]!="worker"), "任命与权限标记不一致")
     r["busy"] = True
     commit(s)
@@ -336,14 +360,26 @@ def main(mode, *args):
         return ui()
     with locked() as s:
         if mode=="owner":
-            stale(s)
+            if args[:1]!=("handover",):
+                stale(s)
             result = operate(s, None, list(args))
         else:
             priv, *args = args
             r = current(s, priv)
+            if mode=="stop-issue":
+                return org_stop.issue(s,r,*args)
+            if mode=="stop-check":
+                return org_stop.finish(s,r,args[0])
             if mode=="end":
-                r.pop("busy",None)
-                commit(s)
+                try:
+                    org_mail.finish(s, r, int(args[0]))
+                except (OSError, Refused, TypeError, KeyError, ValueError, subprocess.SubprocessError):
+                    r["mailPending"] = org_mail.PENDING
+                    raise
+                finally:
+                    org_stop.end(s,r)
+                    r.pop("busy",None)
+                    commit(s)
                 return
             if mode=="begin":
                 return gate(s, r, args)
@@ -352,10 +388,14 @@ def main(mode, *args):
             if mode=="runs":
                 require(r["role"]!="worker" and r.get("busy"))
                 page=host.call("orchestration","run-list","--full",*args)
-                runs=[v for v in page["runs"] if v["coordinator_handle"]==r["term"]]
+                runs=[v for v in page["runs"] if v["coordinator_handle"]==r["term"]
+                      and v["id"]==(r.get("reader") or {}).get("id")]
                 print(json.dumps(dict(ok=True,result=dict(runs=runs,nextCursor=page.get("nextCursor")))))
                 return
             require(mode=="team")
+            org_stop.require_free(r,reviewing=args[:1]==["continue-check"])
+            if args[:1] not in (["me"],["inbox"],["list"],["audit"],["receipt"]):
+                eligible(s,r)
             result = operate(s, r["id"], args)
         print(json.dumps(result,ensure_ascii=False))
 

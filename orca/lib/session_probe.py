@@ -242,6 +242,23 @@ def codex(pid):
             check(record["type"] == "session_meta" and payload["id"] == sid and payload["cwd"] == project)
             if pid is not None:
                 check(writer(pid) == (sid, path, lock, log))
+                result["writer"] = [int(pid.name),stat_fields(pid)[-1]]
+                # Optional live-turn evidence for continuation. Never export
+                # text, options, account data or the contents of a rollout.
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4 * MAX_LINE))
+                for line in reversed(stream.read(4 * MAX_LINE).splitlines()):
+                    if b'"turn_context"' not in line or len(line)>MAX_LINE:
+                        continue
+                    try:
+                        item = json.loads(line)
+                        if item["type"] == "turn_context":
+                            ctx = item["payload"]
+                            pins = [ctx.get(k) for k in ("model","effort","approval_policy","sandbox_policy")]
+                            if pins[0] and pins[2] and pins[3]:
+                                result["turn"] = hashlib.sha256(json.dumps(pins,sort_keys=True).encode()).hexdigest()
+                            break
+                    except (ValueError,TypeError,KeyError,AttributeError):
+                        continue
                 if not isolated:
                     check(payload.get("originator") == "codex-tui" and binary_digest(pid) == binary_digest(tui))
                     check(stat_fields(pid) == daemon_stat and writer(tui, allow_absent=True) is None)
@@ -276,6 +293,9 @@ def claude(pid):
 result = dict(sessionId=None, version=None, verified=False, isolated=None)
 try:
     agent, project, expected, mode = sys.argv[1:]
+    extended = mode=="continuation" and agent=="codex"
+    if extended:
+        mode="live"
     check(os.getuid() == DEV and agent in ("claude", "codex") and mode in ("live","history"))
     check((mode == "live" and not expected) or re.fullmatch(UUID, expected))
     check(Path(project).is_absolute() and Path(project).is_dir()
@@ -285,8 +305,17 @@ try:
     sid, ver, flag = (claude if agent == "claude" else codex)(pid)
     if pid is not None:
         check(processes() == (pid, before))
+        if agent=="codex":
+            args=(pid/"cmdline").read_bytes()
+            check(0 < len(args) <= MAX_LINE)
+            result["process"] = dict(pid=int(pid.name), start=before[-1],
+                digest=hashlib.sha256(args).hexdigest(), noDaemon=requested_isolation(pid),
+                bypass=any(x in (b"--yolo", b"--dangerously-bypass-approvals-and-sandbox")
+                           for x in args.split(b"\0")))
     result.update(sessionId=sid, version=ver, verified=True, isolated=flag)
 except Exception:
-    pass  # No traceback, path, command line, transcript or environment reaches the host.
+    result = dict(sessionId=None, version=None, verified=False, isolated=None)
+if not result["verified"] or not extended:
+    result = {key:result[key] for key in ("sessionId","version","verified","isolated")}
 print(json.dumps(result))
 """

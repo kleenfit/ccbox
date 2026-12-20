@@ -1,6 +1,14 @@
 # shellcheck shell=bash
 reply() {   # $1 请求编号，$2 退出码；正文取自 $PRIV/out、$PRIV/err
   local o e
+  if [ -n "${GATED:-}" ]; then
+    GATED=""
+    if ! team_tool end "$PRIV" "$2" 2>> "$PRIV/err"; then
+      : > "$PRIV/out"
+      printf 'ccbox: 请求结果未核实，请核对原操作，禁止重发。\n' >> "$PRIV/err"
+      set -- "$1" 75
+    fi
+  fi
   if [ -n "${TEAM:-}" ] && [ -f "$PRIV/team-unread" ]; then
     printf '\nccbox: 有职级通知或团队信件，请用 orca team inbox 查收。\n' >> "$PRIV/err"
   fi
@@ -20,7 +28,7 @@ reply_deny() {   # $1 请求编号，$2 原因
 }
 
 handle() {   # 处理一行请求
-  local line="$1" id n i t v f size deferred=""
+  local line="$1" id n i t v f size deferred="" GATED=""
   T=()
   IFS=' ' read -r -a T <<< "$line"
   if [ "${T[0]:-}" != Q ]; then log "忽略一行看不懂的内容（${#line} 字节）"; return 0; fi
@@ -87,13 +95,30 @@ handle() {   # 处理一行请求
     i=$((i + 1))
   done
 
+  if [ -z "${TEAM:-}" ] && [ -f "$PRIV/team-managed" ] &&
+     { [ -n "$SESSION_MODE" ] || is_lead; }; then
+    reply_deny "$id" "尚未核实本机职级和派发，请 Owner 复核原启动"
+    return
+  fi
   if [ "${ARGS[0]}" = team ] || [ "${ARGS[0]}" = full ]; then
     if [ -z "${TEAM:-}" ] || [ "$f" != 0 ]; then
       reply_deny "$id" "需要本地独立身份，仅接受文字参数"
       return
     fi
+    if [ "${ARGS[0]}" = team ] && [ "${ARGS[1]:-}" = continue ]; then
+      if ! is_lead || ! reserve_start check; then
+        reply_deny "$id" "没有主管任命或已达到派发限额"
+        return
+      fi
+      deferred=continuation
+      rm -f "$PRIV/issued"
+    fi
     team_tool "${ARGS[0]}" "$PRIV" "${ARGS[@]:1}" > "$PRIV/out" 2> "$PRIV/err"
     RC=$?
+    if [ "$deferred" = continuation ] && [ -f "$PRIV/issued" ]; then
+      reserve_start
+      rm -f "$PRIV/issued"
+    fi
     log "组织请求 #$id → 退出码 $RC"
     reply "$id" "$RC"
     return
@@ -103,11 +128,9 @@ handle() {   # 处理一行请求
       reply "$id" 126
       return
     fi
+    GATED=1
   fi
   handle_native "$id" "$n"
-  local handled=$?
-  if [ -n "${TEAM:-}" ]; then team_tool end "$PRIV" || return 1; fi
-  return "$handled"
 }
 
 handle_native() {
@@ -169,6 +192,7 @@ handle_native() {
     log "工作树派发 #$id 委派 $((${#WT_GRANTS[@]} / 2)) 项 → 退出码 $RC"
     reply "$id" "$RC" || return 1
   else
+    if ! prepare_stop; then reply_deny "$id" "$OWN_WHY"; return; fi
     run_orca
     if [ "$WT_START" = grouped ]; then finish_group; fi
     log "放行 #$id $(describe "${FINAL[@]}") → 退出码 $RC"
@@ -181,7 +205,7 @@ handle_native() {
         rm -f "$PRIV/terminal.json" "$PRIV/release.json"
         mv -f "$PRIV/main.out" "$PRIV/out"; mv -f "$PRIV/main.err" "$PRIV/err"
         RC="$CONFIRM_RC"
-        if [ "$RC" = 75 ]; then
+        if [ "$RC" = 75 ] && [ -z "${TEAM:-}" ]; then
           NOTES="${NOTES}ccbox: 未确认回收。先查 orca orchestration worker-show --dispatch ${OWN_DISPATCH}，不要直接重试。
 "
         fi ;;

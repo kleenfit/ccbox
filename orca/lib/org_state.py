@@ -1,5 +1,6 @@
 """Host-private authority. One registry per macOS user, never mounted into Docker."""
 from contextlib import contextmanager
+import copy
 import fcntl
 import json
 import os
@@ -154,25 +155,64 @@ class Local:
     def guard(self):
         require(time.monotonic() < self.deadline, "身份复核超时")
 
-    call = Host.call
+    def call(self, *args):
+        # Orca infers a bound Run from cwd even without a terminal handle.
+        # An authority check must see *all* Runs, including a former owner.
+        if args[:2] == ("orchestration", "worker-list") and "--run" not in args:
+            unbound = copy.copy(self)
+            unbound.project = str(ROOT / "orca/lib")
+            unbound.env = dict(self.env, PWD=unbound.project)
+            return Host.call(unbound, *args)
+        return Host.call(self, *args)
 
     def native(self, term):
-        args = []
+        # A retained PTY can appear on multiple pages. Only its current
+        # resource owner is authoritative. Do not rely on creation order.
+        args, seen, cursors, matches = [], {}, set(), {}
+        total = None
         for _ in range(100):
             items = self.call("orchestration", "worker-list", "--full", "--limit", "100", *args)
-            require(items["scope"]["source"] == "all", "原生派发范围不完整")
+            page = items["page"]
+            require(items["scope"]["source"] == "all" and not items.get("truncated")
+                    and type(page["total"]) is int and total in (None,page["total"]),
+                    "原生派发范围不完整")
+            total = page["total"]
             for w in items["workers"]:
+                did = token(w["dispatchId"])
+                require(did not in seen, "派发分页已变化")
                 res = w.get("resource") or {}
+                seen[did] = (w["runId"],w.get("agentTerminalHandle"),res.get("terminalHandle"))
                 if term in (w.get("agentTerminalHandle"), res.get("terminalHandle")):
-                    run = self.call("orchestration", "run-show", "--id", token(w["runId"]), "--full")["run"]
-                    require(run["id"] == w["runId"])
-                    return dict(dispatch=w["dispatchId"], task=w["taskId"], run=w["runId"],
-                                coordinator=run["coordinator_handle"], owner=res.get("ownerDispatchId"),
-                                endpoint=res.get("endpointIncarnation"))
-            if not items["page"]["hasMore"]:
-                return None
-            args = ["--cursor", items["page"]["nextCursor"]]
-        raise Refused("原生派发清单过长，无法确认身份")
+                    matches[did] = w
+            if page["hasMore"] is False:
+                require(total==len(seen) and not page.get("nextCursor"), "原生派发分页不完整")
+                break
+            cursor = page["nextCursor"]
+            require(page["hasMore"] is True and items["workers"] and cursor and cursor not in cursors)
+            cursors.add(cursor)
+            args = ["--cursor", cursor]
+        else:
+            raise Refused("原生派发清单过长，无法确认身份")
+        if not matches:
+            return None
+        owners = [w for did,w in matches.items() if (w.get("resource") or {}).get("ownerDispatchId")==did]
+        require(len(owners)==1, "没有唯一的原生终端所有者")
+        w = owners[0]
+        res = w["resource"]
+        # Some global projections redact an earlier owner's handle. Its
+        # dispatch must still be visible in this Run, with no conflicting PTY.
+        prior = res["priorOwnerDispatchIds"]
+        require(res["terminalHandle"]==term and res["endpointId"]==self.runtime
+                and isinstance(prior,list) and w["dispatchId"] not in prior
+                and len(prior)==len(set(prior)) and set(matches)-{w["dispatchId"]} <= set(prior)
+                and all(did in seen and seen[did][0]==w["runId"] and
+                        all(h in (None,term) for h in seen[did][1:]) for did in prior),
+                "原生终端与历史派发链不符")
+        run = self.call("orchestration", "run-show", "--id", token(w["runId"]), "--full")["run"]
+        require(run["id"] == w["runId"])
+        return dict(dispatch=w["dispatchId"], task=w["taskId"], run=w["runId"],
+                    coordinator=run["coordinator_handle"], owner=res["ownerDispatchId"],
+                    endpoint=res["endpointIncarnation"], generation=run["consumer_generation"])
 
 
 def lookup(row):
@@ -255,8 +295,21 @@ def join(priv, runtime, instance, tree, manual):
                         and r["term"] == row["custody"]["coordinator"] and marked(r)):
                     require(row["custody"]["endpoint"] == instance
                             and row["custody"]["dispatch"] == row["custody"]["owner"])
-                    verify(r, True)
+                    leader = verify(r, True)
+                    require(not r.get("pending") and not r.get("mailPending")
+                            and not r.get("inheritedMail") and not r.get("continuing")
+                            and not r.get("stopPlan") and not r.get("stopFence")
+                            and r["common"] == row["common"])
+                    if r["native"]:
+                        import org_mail
+                        fixed_chain(s,r,leader)
+                        org_mail.authorize(s,r,leader,row["custody"]["run"])
+                        info = leader.call("orchestration","worker-show","--dispatch",
+                                           token(row["custody"]["dispatch"]),"--full")
+                        require(info["dispatch"]["creatorDispatchId"] == r["custody"]["dispatch"],
+                                "下级派发未归属当前上行创建链")
                     row["manager"] = row["creator"] = r["id"]
+                    row["managerEpoch"] = r["epoch"]
                     break
         record(s, row, None)
 
@@ -294,20 +347,83 @@ def public(row):
     if "recovery" in row:
         result.update({k: row["recovery"].get(k) for k in
                        ("sessionId", "version", "isolated", "verified", "resumedFrom")})
+    if row.get("reader"):
+        result["reader"] = {k:row["reader"][k] for k in ("id","generation")}
+    if row.get("mailPending"):
+        result["mailPending"] = row["mailPending"]
+    if row.get("inheritedMail"):
+        result["inheritedMail"] = row["inheritedMail"]
+    if row.get("custody"):
+        result["dispatch"] = row["custody"]["dispatch"]
+        result["fixedLeader"] = bool(row.get("fixed"))
+    rec = row.get("recovery",{})
+    extra = rec.get("mounts",[]) + rec.get("delegated",[])
+    if extra:
+        result.update(extraMounts=extra, mountWarning="职级变化不会卸载现有目录，缩权请交接到新容器")
+    if row.get("continuing") or row.get("stopPlan") or row.get("stopFence"):
+        result["unresolved"] = "续单或回收结果待核实，禁止重发"
     return result
+
+
+def fixed_chain(s,row,host,appoint=False):
+    """The two Runs are distinct. Only the original Director can appoint this employee."""
+    import org_mail
+    c = row["custody"]
+    manager = s["sessions"].get(row.get("manager"))
+    require(manager and manager["id"] == row["creator"] and not manager["native"]
+            and manager["role"] in ("director","od") and not manager.get("pending")
+            and manager["runtime"] == row["runtime"] and manager["common"] == row["common"]
+            and not manager.get("inheritedMail") and not manager.get("stopPlan") and not manager.get("continuing")
+            and row.get("managerEpoch")==manager["epoch"] and not row.get("pending")
+            and not row.get("mailPending") and not row.get("continuedFrom")
+            and c["coordinator"] == manager["term"] and c["owner"] == c["dispatch"]
+            and c["endpoint"] == row["instance"], "固定团队创建链已变，请先核对交接")
+    upstream = verify(manager,True)
+    run = org_mail.authorize(s, manager, upstream, c["run"])
+    info = org_mail.active(host,row)
+    res = info["terminalResource"]
+    require(run["consumer_generation"] == c["generation"] and info["dispatch"]["creatorDispatchId"] is None
+            and not res["priorOwnerDispatchIds"] and res["originDispatchId"] == c["dispatch"]
+            and res["worktreeId"] == row["tree"] and res["ownershipState"] == "owned"
+            and info["observation"]["status"]=="live" and info["observation"]["exactWorker"] is True
+            and info["worker"]["state"] in ("ready","active"), "未确认原生员工身份")
+    pin = dict(managerEpoch=manager["epoch"], dispatch=c["dispatch"], resource=res["id"])
+    if appoint:
+        require(not manager.get("busy") and not row.get("busy") and not row.get("reader")
+                and org_mail.current(host,row) is None, "已有在途请求或其他 Run")
+    else:
+        require(row["role"]=="leader" and row.get("fixed")==pin, "没有固定团队任命")
+    return pin
+
+
+def eligible(s,row):
+    require(not row.get("pending") and not row.get("mailPending")
+            and not row.get("inheritedMail"), "待交接或仅限收信，禁止管理")
+    if row["native"] and row["role"]!="worker":
+        fixed_chain(s,row,verify(row,True))
 
 
 def change(s, actor, target, role, manager="auto"):
     before = {k: policy._snapshot(r) for k, r in s["sessions"].items()}
-    row = policy.change(s, actor, target, role, manager=manager)
+    employee = s["sessions"][target]
+    fixed = None
+    if (employee["native"] and employee.get("managerEpoch") and employee["role"]=="worker"
+            and role=="leader" and manager in ("auto",employee["manager"])
+            and actor in (None,employee["manager"]) and employee.get("manager")
+            and s["sessions"][employee["manager"]]["role"] in ("director","od")):
+        fixed = fixed_chain(s,employee,verify(employee,True),appoint=True)
+        manager = employee["manager"]
+    row = policy.change(s, actor, target, role, manager=manager, fixed=fixed)
     changes = [r for k, r in s["sessions"].items()
                if before[k] != policy._snapshot(r)]
     for r in changes:
-        require(not r.get("busy"), "此会话有指令在执行，请待原回执确认")
+        require(not r.get("busy") and not r.get("stopPlan") and not r.get("continuing"),
+                "此会话有指令在执行，请待原回执确认")
         verify(r, True)
         prior = before[r["id"]]["manager"]
         if prior:
-            require(not s["sessions"][prior].get("busy"), "原主管指令仍在执行")
+            require(not any(s["sessions"][prior].get(k) for k in ("busy","stopPlan","continuing")),
+                    "原主管指令仍在执行")
             verify(s["sessions"][prior], True)
         if r.get("manager"):
             verify(s["sessions"][r["manager"]], True)

@@ -58,8 +58,8 @@ def metadata(agent, volume, separate, isolation, ro, rw, args):
         if flag == "--no-daemon" and agent == "codex" and not sep:
             rec["explicitNoDaemon"] = True
             continue
-        if flag in ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-skip-permissions",
-                    "--force"):
+        if not sep and (flag in ("--dangerously-skip-permissions", "--force") or
+                        (agent == "codex" and flag in ("--yolo", "--dangerously-bypass-approvals-and-sandbox"))):
             rec["approvalOverride"] = True  # never replay these permissions
             continue
         if flag in ("--no-alt-screen","--disable-auto-update") or (
@@ -135,6 +135,8 @@ def capture(row, host, launch):
 
 def probe(host, row, expected, mode):
     from session_probe import PROBE
+    if mode=="live" and row.get("native") and row["agent"]=="codex":
+        mode="continuation"
     out = docker(host,"exec","-u","dev",row["cid"],"/usr/bin/python3","-ISB","-X","utf8",
                  "-c", PROBE, row["agent"], row["project"], expected or "", mode)
     result = decode(out.encode())
@@ -209,6 +211,8 @@ def watch(sid):
                     expected = proof["sessionId"]
                     if not verified:
                         update(sid,cid,sessionId=expected,version=v,verified=True,
+                               process=proof.get("process"), writer=proof.get("writer"),
+                               initialTurn=proof.get("turn"),
                                isolated=proof.get("isolated") is True if row["agent"]=="codex" else None)
                     verified = True
                     delay = 60

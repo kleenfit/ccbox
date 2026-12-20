@@ -80,6 +80,12 @@ def _record(state, actor, event, target, before, after, recipients, result="ok")
         detail = "{} {} → {}，直属 {}，{}".format(
             target, old, after["role"], after["manager"] or "独立或待指定",
             after.get("pending") or after["status"])
+        row = state["sessions"].get(target,{})
+        rec = row.get("recovery",{})
+        if before and (rec.get("mounts") or rec.get("delegated")):
+            detail += "。职级变化不会卸载原目录，旧容器可能仍可写，缩权请交接到新容器"
+        if row.get("mailPending"):
+            detail += "。"+row["mailPending"]
     for sid in sorted(set(recipients) - {None}):
         live = state["sessions"].get(sid, {}).get("status") == "active"
         state.setdefault("mail", []).append(dict(
@@ -166,6 +172,8 @@ def _apply(state, actor, row, role, manager, pending=None):
         _invalidate(state, actor, row["id"])
         row["epoch"] = _id()
     row.update(role=role, manager=manager, pending=pending)
+    from org_mail import changed
+    changed(row, before)
     if pending:
         row["pendingBy"] = actor
     else:
@@ -175,7 +183,7 @@ def _apply(state, actor, row, role, manager, pending=None):
         _record_role(state, actor, event, row, before)
 
 
-def change(state, actor, target, role, manager="auto"):
+def change(state, actor, target, role, manager="auto", *, fixed=None):
     row = _active(state, target)
     rank = _rank(role)
     scope = None
@@ -219,6 +227,15 @@ def change(state, actor, target, role, manager="auto"):
             _apply(state, actor, row, role, manager)
         return row
     if row.get("native"):
+        if fixed:
+            _require(row["role"] == "worker" and role == "leader" and not children
+                     and not row.get("pending") and actor in (None,manager)
+                     and manager and manager == row["manager"] == row["creator"]
+                     and parent["role"] in ("director","od") and not parent.get("native")
+                     and fixed["managerEpoch"] == parent["epoch"])
+            _apply(state, actor, row, role, manager)
+            row["fixed"] = fixed
+            return row
         _apply(state, actor, row, row["role"], row.get("manager"),
                f"待交接至 {role}，直属 {manager or '独立'}，原生派发未解绑")
         return row
@@ -271,6 +288,8 @@ def depart(state, target, status, actor=None):
     if row["status"] == "active" and "recovery" in row:
         row["recovery"].update(previousManager=row.get("manager"), previousRole=row["role"],
                                endedAt=time.time(), handoff=bool(row.get("pending")))
+    if row.get("reader"):
+        row["mailPending"] = "旧 Run 读者已离线，请 Owner 复核接任"
     row.update(status=status, manager=None, epoch=_id(), pending=None)
     row.pop("pendingBy", None)
     _record_role(state, actor, "已关闭" if status == "closed" else "失联", row, before)

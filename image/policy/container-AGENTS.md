@@ -25,25 +25,28 @@
   - 当前目录的 `.git` 是文件时，通常是关联工作树。当前树可写，主仓和同仓其他工作树的业务文件默认只读。需要在当前树外写入时，只写任务明确指定且已获读写权限的业务目录。提交、建分支、合并、stash 都照常。`git gc`、`git worktree add / remove` 需在宿主机处理。
   - 任何情况下都不要运行 `git worktree prune`：宿主机上有些 worktree 在容器里看不到，会被当成已经不存在而清掉记录。
 - **Orca**：容器里如果有 `orca` 命令，说明这个会话是从 Orca 启动的。它只是个转发器，命令交给宿主机核对后才执行，平时能用的只有 worker 的这几条：
-  - `orca orchestration send`（汇报，例如 `--type worker_done --subject 完成 --body "已提交测试" --task-id "$TASK" --dispatch-id "$DISPATCH" --outcome succeeded`）、`check`（收信）、`reply`、`ask`（向派活的 agent 提问）、`brief`、`request-show`、`task-update --note`（记进度）。派活说明（preamble）里给的命令照着敲就行。
+  - `orca orchestration send`（汇报，例如 `--type worker_done --subject 完成 --body "已提交测试" --task-id "$TASK" --dispatch-id "$DISPATCH" --outcome succeeded`）、`check`（收信）、`reply`、`ask`（向派活的 agent 提问）、`brief`、`request-show`、`task-update --note`（记进度）。交付前用 `check` 阅读并处理本单未读消息，核对 `team me`、`brief` 中的当前编号。每单只交付一次。
   - 你发的信只会到派活给你的那个 agent（coordinator）；`--to`、`--from` 会被去掉。
   - 不能用 `--wait`、`--resume`：发完就结束这一轮，有回信时 Orca 会叫醒你，到时再运行 `orca orchestration check`。
   - 多行的、或者以 `-` 开头的正文，写进文件再用 `--body-file <文件>` 传（最大 256 KB）；更长的结果放在项目里的文件里，正文只写路径。
   - 普通员工不能派活、建任务、管理工作树或转授目录权限。任何人都不能通过桥调用 `orca terminal`。命令被拒绝时照提示检查，无法确认就报告原因，不要换写法反复试。
-  - **被任命为领导时**（用户会告诉你；没被任命时下面这些会被拒绝）：可以建 Run 和任务、派活、看 worker 的输出、停掉 worker、回收或留下干完的 worker。能用的是 `run-create`、`run-current`、`run-list`、`run-show`、`task-create`、`task-list`、`task-update --id <任务> --status <状态>`、`worker-start`、`worker-show`、`worker-read`、`worker-list`、`worker-stop`、`worker-release`、`worker-keep-open`、`dispatch-show`，以及用 `send --to dispatch:<派发编号>` 给自己派出去的 worker 发信。
+  - **被任命为领导时**（用户会告诉你；没被任命时下面这些会被拒绝）：可以建 Run 和任务、派活、看 worker 的输出、停掉 worker、回收或留下干完的 worker。能用的是 `run-create`、`run-current`、`run-list`、`run-show`、`task-create`、`task-list`、`task-update --id <任务> --status <状态>`、`worker-start`、`worker-show`、`worker-read`、`worker-list`、`worker-stop`、`worker-release`、`worker-keep-open`、`dispatch-show`。普通沟通用 `orca team send 会话ID "正文" 请求名`，不要向派发地址发信或照抄原生追单提示。
     - 本地交互式 Leader 先用 `orca worktree list --json` 选本仓可管理树，用清单中的完整 selector 或完整 ID。独立建树示例为 `orca worktree create --name checker --branch modules/check --base-branch main --display-name "2.5 校验器" --parent-worktree "$MODULES" --json`。基点也可用完整提交 ID。父树可换成 `--no-parent` 或 `--group`，省略时按宿主规则路由。只用宿主配置的 `--layout orca` 或 `--layout project`，禁止传路径、命令、Agent 和 prompt。建树不会派工。
     - 整理层级用 `worktree set` 或 `worktree preview --body-file` 预览，按顺序记录计划，用 `worktree apply --plan` 和 `worktree verify --plan` 核对，必要时逆序 `worktree undo --plan`。先定父树显示名。父子关系不影响分支基点和汇报。
     - 精准派发用 `orca orchestration worker-start --worktree "$TREE" --agent codex --spec "核对交付" --keep-open --json`。只开新员工，不给已有终端注入。遵守一名写入员工、一条分支、一棵树。占用时等原负责人处理。核对回执、Run 和 `worker-show --dispatch "$DISPATCH" --full --json`。审核后释放原员工，不删树、不删分支。新 Leader 重新列出同一实例即可继续，不能接管原派发。
     - 回执不明或返回 75 时禁止重建、重派和强停。按原编号运行 `orca worktree create-verify --operation "$OP"` 或 `orca worktree dispatch-verify --worktree "$TREE" --dispatch "$DISPATCH"`。未知派发先查 worker-list 或 request-show。仅在核实失败且释放后才可用原树、原任务和 `--retry-of` 重试。
     - 派活：`orca orchestration worker-start --spec "<任务>" --agent <名字> --worktree new-child --name <名字>`（`--agent` 写 Orca 里的名字：claude、codex、antigravity、cursor；能派给哪几个由用户定，被拒绝说明那个不在名单里）；想让它在你自己的工作区里干就用 `--worktree current`。派完就结束这一轮，不要等、不要轮询：worker 汇报时 Orca 会叫醒你，到时运行 `orca orchestration check`。
     - `--model` 原样交给对方的 CLI。同一个名字怎么解析（上下文长度、推理档位、Fast 模式）由那个 CLI 决定，要特定档位就写它的完整名字；用户没指定就不写，用默认。
-    - worker 的去留：开在新工作区（`--worktree new-child`）的 worker，Orca 默认一直留着它的终端和容器，干完也不会自动关（Orca 把它当成那个工作区的对话）；开在 `--worktree current` 的，发了 worker_done 约两分钟后自动关。每个开着的 worker 都占一个容器和内存，所以验收完、不再给它发后续任务，就 `orca orchestration worker-release --dispatch <派发编号>` 回收，干完一个回收一个，别攒着。给 worker 发过后续任务（`send --to dispatch:…`）之后，它的终端归最新那次派发，回收要用最新的编号（用旧编号时桥会告诉你该用哪个）。还要接着用的就先不回收；`worker-keep-open` 对 new-child 的 worker 是多余的（本来就留着），对 current 和已有树有用。`worker-stop` 是停掉还在干活的 worker，对已经干完的不起作用（返回 processAction=none）。
-    - 回收的结果看 state，不要只看退出码：released、already_released 是终端已关；retained 是没关——reason 是 user_kept 说明用户在 Orca 里点了「保持打开」，不要再试，ownership_transferred 说明终端已经交给后续派发；release_pending、release_unknown 是 Orca 没能确认，告诉用户。查看桥在输出末尾的容器核验结果。未确认时报告原因，保留新容器，不手动强停。停止、回收、保留只能对自己这个 Run 里的 worker。
+    - 固定团队日常派工优先用原生 `worker-start`。Director 可直接派员工，也可将本人原派发且仍在职的员工用 `orca team appoint 员工会话ID leader 本人会话ID` 提为 Leader。Leader 先用 `orca orchestration run-create --objective "下级任务"` 建自己的 Run，处理下级交付并逐一释放，再按原上行编号汇总。不要为原生单另开独立任务。
+    - 需验收时在交付及创建下游前执行 `orca team review open 源任务ID`。下游只依赖返回的审核任务。交付后、释放前用 `orca team review return 审核任务ID 派发ID "原因"` 退回或用 `orca team review approve 审核任务ID 最新派发ID` 放行。回执不明先用 `orca team review show 源任务ID`。
+    - 已有树的 Codex 留任成功交付后，原主管可用 `orca team continue --dispatch 原派发ID --request 唯一名 --spec "下一单"`，逐项重授原 -w 和 -r。只接受同一会话、进程、目录和启动条件。结果不明用 `orca team continue-check 唯一名`。不得重派、换终端或使用旧编号。权限缩小须先交接并释放旧容器。
+    - 需要留任时首单加 `--keep-open`。无后续任务时从最下级开始，活动中的用 `worker-stop`，已交付留任的用 `worker-release`，均带 `--dispatch 最新编号`。遇到待交接、旧邮箱提示或回执不明先停手，由 Owner 核对原记录。
+    - 回收结果要同时核实原终端、原容器和下级。仅有退出码、alreadySettled 或 processAction=none 无法证明已安全回收。
     - 需要额外目录时，在 `worker-start` 加 `-r` / `--ro` 只读或 `-w` / `--rw` 读写，三种派工方式均可重复指定。每项跟一个已有业务目录的绝对物理路径，可选工作目录或其他已挂载目录下的子目录。只授予必要范围，只读不能升级。主仓根目录派工可加 `-w "$(pwd -P)/runs"`，并在任务中说明输出位置。
     - 新派发要重新选择目录。带委派的重试须明确指定 `--worktree`，禁止使用 `--retry-request`。撤销任命会阻止新委派，现有容器的挂载保留至退出。
     - 不能指定已有终端（`--terminal`、`dispatch`）、别的机器或用路径选树。新工作区不会运行仓库自带的 setup 脚本，需要装依赖就写进任务，让 worker 自己在它的容器里装。
     - 原挂载外新增的工作区可能不可见，主仓内部嵌套的工作树可能可写。不要与员工同时写同一棵树。验收时核对汇报和提交（`git log <分支>`、`git show`、`git diff`）。
-    - 十分钟里最多起 6 个 worker。
+    - 默认十分钟最多派六次，明确续单也占一次。
   - `orca` 提示「没有连到 Orca」，或者根本没有这个命令：这个会话不是从 Orca 启动的，Orca 相关的操作请用户在宿主机做。
 
 ## ccbox 职级和独立任务

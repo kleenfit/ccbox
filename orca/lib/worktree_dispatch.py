@@ -209,7 +209,9 @@ def observe(host, dispatch, record, *, new=False, closing=False, op=None, info=N
             and (unassigned or (d.get("assigneeHandle", term) == term
                  and d.get("processIncarnation", r["endpointIncarnation"]) == r["endpointIncarnation"]))
             and d.get("retryOfDispatchId") == record.get("retry")
-            and d.get("followUpOf") == record.get("previous")
+            and d.get("followUpOf") == (None if record.get("explicitContinuation") else record.get("previous"))
+            and (not record.get("explicitContinuation") or
+                 (r["priorOwnerDispatchIds"] == record["lineage"] and record["lineage"][-1] == record["previous"]))
             and w["worktreeId"] == r.get("worktreeId", tree["id"]) == tree["id"]
             and r["endpointId"] == w.get("runtimeEpoch", host.runtime) == host.runtime
             and w["agentTerminalHandle"] == term and term.startswith("term_")
@@ -339,6 +341,7 @@ def bound(host, op, dispatch, original_cid):
         dispatch = token(info["handedOnTo"])
         info = host.call("orchestration", "worker-show", "--dispatch", dispatch, "--full")
     if previous != dispatch:
+        require(not (host.priv / "team-id").exists(), "意外的原生追单，禁止自动继承控制权")
         resource = info["terminalResource"]
         require(previous in resource["priorOwnerDispatchIds"] and dispatch not in workers
                 and not record["released"], "无法证明原终端已转交给这个派发")
@@ -448,6 +451,7 @@ def start(host, value, timeout, *args, grants=None):
             argv.append(v)
     record = dict(tree=tree, leader=host.handle, session=host.instance, runtime=host.runtime,
                   run=run, task=opts.get("--task"), agent=opts["--agent"], prior=prior,
+                  requested={k:opts.get("--"+k) for k in ("agent","model","effort")},
                   retry=opts.get("--retry-of"), createdAt=time.time())
     grant = None
     if grants:
