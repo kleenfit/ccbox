@@ -1,0 +1,13 @@
+# ccbox 放进来的 Codex 默认设置（只在第一次启动、这个文件还不存在时放一次，之后归你改）。
+# 改法：ccbox shell --agent codex，然后编辑 ~/.codex/config.toml。
+
+# 容器就是沙箱：Codex 自带的沙箱和逐条审批都关掉。
+# 这两行只在 ccbox 容器里才安全，不要抄到 Mac 上的 ~/.codex/config.toml。
+approval_policy = "never"
+default_permissions = ":danger-full-access"
+
+# 容器里没有系统钥匙串，登录信息存成 ~/.codex/auth.json（在 ccbox-codex-home 卷里）
+cli_auth_credentials_store = "file"
+
+# Codex 装在镜像里，容器内更新不了；更新用 ccbox build
+check_for_update_on_startup = false

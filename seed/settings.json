@@ -1,0 +1,10 @@
+{
+  "model": "sonnet",
+  "permissions": {
+    "defaultMode": "bypassPermissions"
+  },
+  "remoteControlAtStartup": true,
+  "agentPushNotifEnabled": true,
+  "tui": "fullscreen",
+  "theme": "auto"
+}

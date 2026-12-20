@@ -1,0 +1,38 @@
+# 运行环境：ccbox 容器
+
+你运行在用户 Mac 上的一个 Docker 容器（ccbox）里，身份是普通用户 dev，没有 root 和 sudo。
+
+- **工作目录**：按宿主授权访问项目及明确挂载的目录。
+- **网络**：默认只能访问公网的 80/443 端口，局域网和宿主机都连不上；strict 模式下只能连 Anthropic，连 DNS 都没有。连不上时直接告诉用户，不要想办法绕过。
+- **没有的工具**：docker、kubectl、kind、gcloud、gh，以及 macOS 命令（sips、textutil、swift、osascript、open、pbcopy）。需要它们的步骤，写好命令请用户在宿主机执行。
+- **浏览器**：镜像里装了 Playwright 无头 WebKit（和 Safari 同核）需要的系统库，但没有浏览器本体；Chromium、Firefox 需要的库没装齐。截图网页、跑 Playwright 测试用 WebKit，并把浏览器下载到项目目录里：设 `PLAYWRIGHT_BROWSERS_PATH` 指向项目里的目录（例如 `.ccbox/ms-playwright`），再把它加进项目的 .gitignore；默认下载到 ~/.cache，容器退出就没了。需要 Chromium 的活请用户在宿主机做。
+- **预装的工具**：
+  - Python 3.13：pymupdf、pypdf、pdfplumber、pikepdf、python-docx、python-pptx、reportlab、img2pdf、Pillow、matplotlib、numpy、pyyaml、httpx、pytest、mcp、ocrmypdf、uv
+  - Node 24 和 npm
+  - poppler（pdftotext、pdfinfo、pdftoppm）、qpdf、ghostscript、tesseract（eng、chi_sim）、ImageMagick
+  - LibreOffice（`soffice --headless --convert-to pdf 文件`）、pandoc
+  - 字体：Noto CJK（中文）、Liberation（替代 Times New Roman / Arial）、Carlito（替代 Calibri）、Caladea（替代 Cambria），替代字体和原字体字宽一致，Word 文档转出来排版不走样
+- **装额外的包**：
+  - `pip install xxx` 会装进 ~/.local，容器退出就没了，适合临时用。
+  - 项目长期要用的 Python 依赖：在项目里建 `.venv-ccbox`（`uv venv --system-site-packages .venv-ccbox`）。不要动项目原有的 `.venv`，那是宿主 macOS 用的。
+  - `npm install -g` 装进 ~/.npm-global，同样容器退出就没了。
+- **PDF 转图片**：优先用 pdftoppm 或 pymupdf。ImageMagick 处理 PDF 可能被它的安全策略拦下。
+- **git**：可以在本地提交；容器里没有远程仓库的凭据，push 留给用户在宿主机做。
+  - `.git/config` 和 `.git/hooks` 是只读的。不带 `--global` 的 `git config`、`git remote add`、`git branch -u` 会失败（报 Device or resource busy 或 Read-only file system）。需要改仓库配置时，写好命令请用户在宿主机执行，不要想办法绕过。
+  - 当前目录的 `.git` 如果是一个文件而不是目录，说明这是一个 git worktree。这时能写的只有当前目录；主仓库的工作目录和同一仓库的其他 worktree 也在容器里（路径见 `git worktree list`），只读，可以读来参考，不能改。提交、建分支、合并、stash 都照常。`git gc`、`git worktree add / remove` 在这里做不了，需要时请用户在宿主机做。
+  - 任何情况下都不要运行 `git worktree prune`：宿主机上有些 worktree 在容器里看不到，会被当成已经不存在而清掉记录。
+- **Orca**：容器里如果有 `orca` 命令，说明这个会话是从 Orca 启动的。它只是个转发器，命令交给宿主机核对后才执行，平时能用的只有 worker 的这几条：
+  - `orca orchestration send`（汇报，例如 `--type worker_done --outcome succeeded`）、`check`（收信）、`reply`、`ask`（向派活的 agent 提问）、`brief`、`request-show`、`task-update --note`（记进度）。派活说明（preamble）里给的命令照着敲就行。
+  - 你发的信只会到派活给你的那个 agent（coordinator）；`--to`、`--from` 会被去掉。
+  - 不能用 `--wait`、`--resume`：发完就结束这一轮，有回信时 Orca 会叫醒你，到时再运行 `orca orchestration check`。
+  - 多行的、或者以 `-` 开头的正文，写进文件再用 `--body-file <文件>` 传（最大 256 KB）；更长的结果放在项目里的文件里，正文只写路径。
+  - 没被任命为领导时，派活、建任务都做不了；`orca terminal`、`orca worktree` 任何时候都做不了。命令被拒绝时照提示改一次；还不行就把要执行的命令写给用户，不要换写法反复试。
+  - **被任命为领导时**（用户会告诉你；没被任命时下面这些会被拒绝）：可以建 Run 和任务、派活、看 worker 的输出、停掉 worker、回收或留下干完的 worker。能用的是 `run-create`、`run-current`、`run-list`、`run-show`、`task-create`、`task-list`、`task-update --id <任务> --status <状态>`、`worker-start`、`worker-show`、`worker-read`、`worker-list`、`worker-stop`、`worker-release`、`worker-keep-open`、`dispatch-show`，以及用 `send --to dispatch:<派发编号>` 给自己派出去的 worker 发信。
+    - 派活：`orca orchestration worker-start --spec "<任务>" --agent <名字> --worktree new-child --name <名字>`（`--agent` 写 Orca 里的名字：claude、codex、antigravity、cursor；能派给哪几个由用户定，被拒绝说明那个不在名单里）；想让它在你自己的工作区里干就用 `--worktree current`。派完就结束这一轮，不要等、不要轮询：worker 汇报时 Orca 会叫醒你，到时运行 `orca orchestration check`。
+    - `--model` 原样交给对方的 CLI。同一个名字怎么解析（上下文长度、推理档位、Fast 模式）由那个 CLI 决定，要特定档位就写它的完整名字；用户没指定就不写，用默认。
+    - worker 的去留：开在新工作区（`--worktree new-child`）的 worker，Orca 默认一直留着它的终端和容器，干完也不会自动关（Orca 把它当成那个工作区的对话）；开在 `--worktree current` 的，发了 worker_done 约两分钟后自动关。每个开着的 worker 都占一个容器和内存，所以验收完、不再给它发后续任务，就 `orca orchestration worker-release --dispatch <派发编号>` 回收，干完一个回收一个，别攒着。给 worker 发过后续任务（`send --to dispatch:…`）之后，它的终端归最新那次派发，回收要用最新的编号（用旧编号时桥会告诉你该用哪个）。还要接着用的就先不回收；`worker-keep-open` 对 new-child 的 worker 是多余的（本来就留着），只对 current 的有用。`worker-stop` 是停掉还在干活的 worker，对已经干完的不起作用（返回 processAction=none）。
+    - 回收的结果看 state，不要只看退出码：released、already_released 是终端已关；retained 是没关——reason 是 user_kept 说明用户在 Orca 里点了「保持打开」，不要再试，ownership_transferred 说明终端已经交给后续派发；release_pending、release_unknown 是 Orca 没能确认，告诉用户。查看桥在输出末尾的容器核验结果。未确认时报告原因，保留新容器，不手动强停。停止、回收、保留只能对自己这个 Run 里的 worker。
+    - 不能指定已有的终端（`--terminal`、`dispatch`）、别的机器、任意目录。新工作区不会运行仓库自带的 setup 脚本，需要装依赖就写进任务，让 worker 自己在它的容器里装。
+    - worker 的新工作区是在你启动之后才建的，它的文件不在你的容器里。验收看它的提交（`git log <分支>`、`git show`、`git diff`）或者它的汇报，不要去找那个目录。
+    - 十分钟里最多起 6 个 worker。
+  - `orca` 提示「没有连到 Orca」，或者根本没有这个命令：这个会话不是从 Orca 启动的，Orca 相关的操作请用户在宿主机做。

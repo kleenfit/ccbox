@@ -1,0 +1,168 @@
+#!/bin/bash
+# ccbox 的 orca 替身 —— 在容器里运行，挂在 /usr/local/bin/orca
+#
+# 容器里没有真的 orca，也连不到 Mac 上的 Orca。这个脚本把你敲的参数原样交给 Mac 上的
+# ccbox 桥（ccbox 目录下的 orca/bridge）；桥核对白名单后用真的 orca 执行，再把输出和
+# 退出码带回来。能用的只有 orca orchestration 里 worker 用的那几条，其余会被桥拒绝并说明原因。
+#
+#   orca <参数…>     转发一条命令
+#   orca __relay     由 Mac 上的桥通过 docker exec 启动，在容器里替上面的调用传话
+#
+# 这个文件是只读挂进来的；它拿不到任何比容器里的 CC 更多的权限，安全检查全部在 Mac 那一端。
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+DIR="${CCBOX_ORCA_DIR:-/tmp/.ccbox-orca}"   # 容器内部传话用的目录（不是挂载，Mac 上看不到）
+MAX_FILE=262144                             # --body-file 这类文件最大 256 KB
+WAIT_READY="${CCBOX_ORCA_WAIT_READY:-20}"   # 容器刚启动时等桥接上的秒数
+WAIT_REPLY="${CCBOX_ORCA_WAIT_REPLY:-150}"  # 等一条命令结果的秒数
+
+err() { printf 'orca（ccbox）: %s\n' "$*" >&2; }
+
+valid_id() {
+  case "$1" in
+    ''|*[!A-Za-z0-9]*) return 1 ;;
+  esac
+  [ "${#1}" -le 32 ]
+}
+
+# ---------------------------------------------------------------- relay
+relay() {
+  local id line rest reader
+  rm -rf "$DIR" 2>/dev/null
+  mkdir -m 700 "$DIR" || exit 1
+  mkfifo -m 600 "$DIR/in" || exit 1
+  exec 3<>"$DIR/in"              # 读写方式打开：没有调用方在写的时候也不会读到 EOF
+  exec 5<&0                      # 后台子进程的标准输入会被 bash 换成 /dev/null，先另存一份
+  printf '%s\n' "$$" > "$DIR/pid"
+
+  # Mac → 容器：一行一条结果，写成 r.<id> 文件，等着的调用自己来取
+  (
+    while IFS= read -r line <&5; do
+      id="${line%% *}"
+      rest="${line#* }"
+      valid_id "$id" || continue
+      printf '%s\n' "$rest" > "$DIR/r.$id.tmp" && mv -f "$DIR/r.$id.tmp" "$DIR/r.$id"
+    done
+    kill -TERM "$$" 2>/dev/null    # 标准输入断了：Mac 上的桥没了
+  ) &
+  reader=$!
+  # shellcheck disable=SC2064
+  trap "kill $reader 2>/dev/null; rm -rf '$DIR'; exit 0" EXIT TERM INT HUP
+
+  printf 'H 1\n'                 # 告诉桥：接上了
+  # 容器 → Mac：调用方把请求写成 q.<id> 文件，再把 id 写进管道
+  while IFS= read -r id <&3; do
+    valid_id "$id" || continue
+    [ -f "$DIR/q.$id" ] && [ ! -L "$DIR/q.$id" ] || continue
+    cat "$DIR/q.$id"
+    rm -f "$DIR/q.$id"
+  done
+}
+
+# ---------------------------------------------------------------- 一次调用
+relay_alive() {
+  local p
+  [ -p "$DIR/in" ] && [ -f "$DIR/pid" ] || return 1
+  p="$(cat "$DIR/pid" 2>/dev/null)"
+  case "$p" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$p" 2>/dev/null
+}
+
+b64() { base64 -w0; }
+
+file_token() {   # $1 = 文件路径，或 - 表示标准输入。输出 F:<内容的 base64>
+  local f="$1" size
+  if [ "$f" = - ]; then
+    f="$DIR/s.$ID"
+    head -c $((MAX_FILE + 1)) > "$f"
+  else
+    [ -f "$f" ] || { err "找不到文件：$1"; return 1; }
+    [ -r "$f" ] || { err "读不了文件：$1"; return 1; }
+  fi
+  size="$(wc -c < "$f")"
+  if [ "$size" -gt "$MAX_FILE" ]; then
+    err "文件太大（$size 字节，上限 $MAX_FILE）：$1。把内容写短些，详细结果放在项目里的文件里，正文只写路径"
+    return 1
+  fi
+  printf 'F:'
+  b64 < "$f"
+}
+
+call() {
+  local line a prev="" tok i n reply rc out errtxt waited
+  [ $# -gt 0 ] || set -- --help
+
+  # 等桥接上（容器刚起来的头几秒桥还在连）
+  i=0
+  n=$((WAIT_READY * 10))
+  while ! relay_alive; do
+    if [ "$i" -ge "$n" ]; then
+      err "这个会话没有连到 Orca。要么 ccbox 不是从 Orca 的终端里启动的，要么 Mac 上的桥没起来（看 ccbox 目录下的 orca/log/bridge.log）。"
+      err "需要的 Orca 操作请写好命令，让用户在 Mac 上执行。"
+      exit 69
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+
+  ID="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  # shellcheck disable=SC2064
+  trap "rm -f '$DIR/q.$ID.tmp' '$DIR/q.$ID' '$DIR/r.$ID' '$DIR/s.$ID'" EXIT
+
+  line="Q $ID"
+  for a in "$@"; do
+    case "$prev" in
+      --body-file|--note-file|--spec-file)
+        tok="$(file_token "$a")" || exit 66
+        ;;
+      *)
+        case "$a" in
+          --body-file=*|--note-file=*|--spec-file=*)
+            err "请把 ${a%%=*} 和路径分开写：${a%%=*} <路径>"
+            exit 64 ;;
+        esac
+        tok="A:$(printf '%s' "$a" | b64)"
+        ;;
+    esac
+    line="$line $tok"
+    prev="$a"
+  done
+
+  printf '%s\n' "$line" > "$DIR/q.$ID.tmp" || { err "写不了 $DIR"; exit 70; }
+  mv -f "$DIR/q.$ID.tmp" "$DIR/q.$ID"
+  exec 4<>"$DIR/in"
+  printf '%s\n' "$ID" >&4
+  exec 4>&-
+
+  waited=0
+  n=$((WAIT_REPLY * 10))
+  while [ ! -f "$DIR/r.$ID" ]; do
+    if [ "$waited" -ge "$n" ]; then
+      err "等了 $WAIT_REPLY 秒没有结果。命令可能已经在 Mac 上执行了：不要直接重试，先用 orca orchestration request-show 核对。"
+      exit 75
+    fi
+    if [ $((waited % 20)) -eq 19 ] && ! relay_alive; then
+      err "和 Mac 的连接断了（桥退出了）。"
+      exit 69
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+
+  IFS= read -r reply < "$DIR/r.$ID" || true
+  rc="${reply%% *}"
+  reply="${reply#* }"
+  out="${reply%% *}"
+  errtxt="${reply#* }"
+  case "$rc" in ''|*[!0-9]*) err "桥的回复看不懂"; exit 70 ;; esac
+  case "$out" in O:*) printf '%s' "${out#O:}" | base64 -d 2>/dev/null ;; esac
+  case "$errtxt" in E:*) printf '%s' "${errtxt#E:}" | base64 -d >&2 2>/dev/null ;; esac
+  exit "$rc"
+}
+
+case "${1:-}" in
+  __relay) relay ;;
+  *) call "$@" ;;
+esac

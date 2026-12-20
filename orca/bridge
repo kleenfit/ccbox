@@ -1,0 +1,973 @@
+#!/bin/bash
+# ccbox 的 Orca 桥 —— 在 Mac 上运行
+#
+# ccbox 在 Orca 的终端里启动容器时，顺带在后台起这个脚本。它通过 docker exec 和容器里的
+# orca 替身（orca/shim）连一条文字流：容器把想跑的 orca 命令一行一条发过来，这里核对
+# 白名单，放行的用 Mac 上真的 orca 执行，再把输出和退出码发回去。
+#
+# 改这个文件时别破坏下面几条：
+#   1. 容器发来的东西只当文字处理：不 eval，不拼命令行，不打开容器给的任何路径。
+#      --body-file 这类参数的文件内容由容器里的替身读好发过来，这里存成自己的临时文件再交给 orca。
+#   2. 默认拒绝：子命令、参数名、参数值都要在下面的表里对得上才放行。
+#   3. 只以本终端的身份说话：--from、--to 一律去掉（worker 的信默认发给自己的 coordinator），
+#      --terminal 只能是本终端自己的 handle。
+#   4. 不转发会一直等着的命令（--wait、--resume）。一次只跑一条，每条有超时。
+#   5. 领导停止、回收、保留 worker（worker-stop / worker-release / worker-keep-open）之前，先向 Orca 核对
+#      这个派发所在的 Run 是不是由本终端协调的；核对不了就拒绝。Orca 自己对本机调用方不查这一点。
+#
+# 用法（由 ccbox 调用）：bridge <私有目录> <项目目录> [写进日志的备注]
+#   CCBOX_ORCA_BIN   真 orca 的绝对路径
+#   CCBOX_ORCA_LOG   日志文件
+#   ORCA_* 环境变量  Orca 给这个终端设的，原样继承；orca 靠它们认出是哪个终端在说话
+#
+# 要在 Mac 自带的 bash 3.2 和 BSD 工具下运行：不用关联数组、mapfile、coproc、${x,,} 这些。
+
+PRIV="${1:-}"
+PROJ="${2:-}"
+NOTE0="${3:-}"
+ORCA_BIN="${CCBOX_ORCA_BIN:-}"
+LOG="${CCBOX_ORCA_LOG:-/dev/null}"
+DOCKER="${CCBOX_ORCA_DOCKER:-docker}"
+HANDLE="${ORCA_TERMINAL_HANDLE:-}"
+
+MAXLINE=1048576        # 一行请求最长 1 MB
+MAX_ARGS=64            # 一条命令最多多少个参数
+MAX_ARG=65536          # 单个参数最长 64 KB（更长的正文用 --body-file）
+MAX_FILE=262144        # --body-file 这类文件最大 256 KB
+MAX_OUT=524288         # 带回容器的输出最多 512 KB
+CMD_TIMEOUT="${CCBOX_ORCA_TIMEOUT:-120}"   # 一条 orca 命令最多跑多少秒
+
+# 自己按字节处理字符（[A-Za-z] 只认 ASCII）；跑 orca 时再把语言设置还原
+ORIG_LC_ALL_SET="${LC_ALL+x}"
+ORIG_LC_ALL="${LC_ALL:-}"
+LC_ALL=C
+export LC_ALL
+
+clean() {   # $1 文字，$2 最多多少字节：去掉控制字符，给日志用
+  printf '%s' "$1" | tr -d '\000-\037\177' | cut -c1-"$2"
+}
+log() {
+  printf '%s [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$$" "$*" >> "$LOG" 2>/dev/null
+}
+
+[ -n "$PRIV" ] && [ -d "$PRIV" ] || exit 2
+[ -n "$ORCA_BIN" ] && [ -x "$ORCA_BIN" ] || { log "找不到 orca：$ORCA_BIN"; exit 2; }
+exec </dev/null >>"$LOG" 2>&1
+
+B64D=""
+for opt in --decode -D -d; do
+  if [ "$(printf 'QQ==' | base64 "$opt" 2>/dev/null)" = A ]; then B64D="$opt"; break; fi
+done
+[ -n "$B64D" ] || { log "这台机器的 base64 不会解码，桥不启动"; exit 2; }
+b64d() { base64 "$B64D" 2>/dev/null; }
+b64e() { base64 | tr -d '\n'; }
+
+# ------------------------------------------------------------------ 白名单
+#
+# 参数种类：
+#   bool     不带值
+#   text     任意文字（不能以 - 开头：那样的内容写进文件用 --body-file）
+#   id       编号：只含字母、数字和 _ . : -
+#   enum:…   只能是列出的值
+#   types    逗号分隔的消息类型名
+#   path     一个路径：相对路径，或项目目录里面的绝对路径；不能有 ..
+#   paths    逗号分隔的多个路径，规则同上
+#   file     文件内容（容器里的替身读好传来的）
+#   own      只能是本终端自己的 handle
+#   strip    连同它的值一起去掉
+#   num      一个不大的整数
+#   name     新工作区的名字：字母、数字、点、下划线、连字符
+#   model    模型编号
+#   idjson   编号组成的 JSON 数组，例如 ["task_1","task_2"]
+#   agent    只能是允许派活的那几个 agent（LEAD_AGENTS）
+#   dispatch 只能是 dispatch:<派发编号>
+#   空       不允许
+flag_kind() {   # $1 子命令，$2 参数名
+  case "$1 $2" in
+    "send --subject"|"send --body"|"send --phase") echo text ;;
+    "send --body-file") echo file ;;
+    "send --type") echo "enum:status,worker_done,escalation,heartbeat" ;;
+    "send --priority") echo "enum:normal,high,urgent" ;;
+    "send --outcome") echo "enum:succeeded,failed" ;;
+    "send --thread-id"|"send --task-id"|"send --dispatch-id"|"send --retry-request"|"send --dispatch-capability") echo id ;;
+    "send --files-modified") echo paths ;;
+    "send --report-path") echo path ;;
+    "send --json"|"send --full") echo bool ;;
+    "send --from"|"send --to") echo strip ;;
+
+    "check --unread"|"check --peek"|"check --all"|"check --format"|"check --json"|"check --full") echo bool ;;
+    "check --ack"|"check --retry-request") echo id ;;
+    "check --types") echo types ;;
+    "check --terminal") echo own ;;
+
+    "reply --id"|"reply --retry-request") echo id ;;
+    "reply --body") echo text ;;
+    "reply --body-file") echo file ;;
+    "reply --json"|"reply --full") echo bool ;;
+    "reply --from") echo strip ;;
+
+    "ask --question"|"ask --options") echo text ;;
+    "ask --retry-request"|"ask --dispatch-capability") echo id ;;
+    "ask --json"|"ask --full") echo bool ;;
+    "ask --from"|"ask --to") echo strip ;;
+
+    "brief --dispatch") echo id ;;
+    "brief --json"|"brief --full") echo bool ;;
+
+    "request-show --request") echo id ;;
+    "request-show --json"|"request-show --full") echo bool ;;
+
+    "task-update --note") echo text ;;
+    "task-update --note-file") echo file ;;
+    "task-update --retry-request"|"task-update --dispatch-capability") echo id ;;
+    "task-update --json"|"task-update --full") echo bool ;;
+    "task-update --from") echo strip ;;
+  esac
+}
+
+why_not() {   # 给常见的被拒参数一句解释
+  case "$1" in
+    --wait|--timeout-ms|--resume)
+      echo "桥不转发会一直等着的命令。结束这一轮就行：有回信时 Orca 会叫醒你，到时再运行 orca orchestration check" ;;
+    --on|--on-client|--environment|--pairing-code|--include-remote)
+      echo "不能指定别的机器" ;;
+    --terminal)
+      echo "只能让 Orca 新开一个 agent 终端来起 worker，不能指定已有的终端" ;;
+    --setup|--repo|--base-branch|--comment)
+      echo "新工作区只能从你自己的工作区分出来（--worktree new-child），仓库自带的 setup 脚本不会运行；需要装依赖的话让 worker 自己在容器里装" ;;
+    --run)
+      echo "不能指定 Run：这里只能用自己这次派发的信箱" ;;
+    --file|--payload)
+      echo "不能用 $1：正文用 --body 或 --body-file" ;;
+    --interrupt|--delivery|--for|--chat|--item)
+      echo "这是 coordinator 或 bot 用的参数" ;;
+    --id|--status|--result)
+      echo "worker 只能用 task-update --note 记进度，不能改任务状态" ;;
+    *) echo "这个参数不在允许的范围里" ;;
+  esac
+}
+
+ok_id() {
+  case "$1" in
+    ''|*[!A-Za-z0-9_.:-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 200 ]
+}
+
+ok_path() {
+  local p="$1"
+  case "$p" in
+    ''|-*) return 1 ;;
+    ..|../*|*/..|*/../*) return 1 ;;
+  esac
+  case "$p" in
+    /*)
+      [ -n "$PROJ" ] || return 1
+      case "$p" in
+        "$PROJ"|"$PROJ"/*) ;;
+        *) return 1 ;;
+      esac ;;
+  esac
+  return 0
+}
+
+in_list() {   # $1 值，$2 逗号分隔的清单
+  case "$1" in
+    ''|*,*) return 1 ;;
+  esac
+  case ",$2," in
+    *",$1,"*) return 0 ;;
+  esac
+  return 1
+}
+
+WORKER_SUBS="send,check,reply,ask,brief,request-show,task-update"
+
+# ---- 领导（coordinator）
+# 被你任命为领导的会话多放行下面这些。任命记在桥的临时目录里（$PRIV/lead），容器够不着：
+# 启动时用 ccbox --lead，或者之后在 Mac 上用 ccbox lead。每条请求都现查，撤销立刻生效。
+#
+# 领导能做的是「指挥」：建任务、让 Orca 新开一个装在容器里的 agent 去干、看它的输出、给它发信、停掉它，
+# 干完以后回收它的终端（worker-release），或者留着它继续用（worker-keep-open）。
+# 停止、回收、保留只能对自己的 worker：派发所在的 Run 要由本终端协调（见 own_check，向 Orca 核对）。
+# 堵住的三处（都是能绕出容器的口子）：
+#   --terminal、dispatch       把任务打进一个已有的终端。目标要是 Mac 上的 shell，打进去的字会被当命令执行
+#   --worktree path:… 等       把任意宿主机目录指定成 worker 的工作区
+#   仓库自带的 setup 脚本      新建工作区时 Orca 在宿主机上直接执行它，而这个脚本容器里改得了：一律 --setup skip
+LEAD_SUBS="run-create,run-current,run-list,run-show,task-create,task-list,worker-start,worker-show,worker-read,worker-list,worker-stop,worker-release,worker-keep-open,dispatch-show"
+# 这几条会关终端或改终端的去留，只能对本终端协调的 Run 里的派发用
+LEAD_OWNED_SUBS="worker-stop,worker-release,worker-keep-open"
+LEAD_AGENTS="${CCBOX_ORCA_LEAD_AGENTS:-claude,codex}"   # 领导只能把活派给这些 agent：它们在 Orca 里的启动命令都得是 ccbox
+LEAD_MAX="${CCBOX_ORCA_LEAD_MAX:-6}"                    # 每 LEAD_WINDOW 秒最多起几个 worker（防止失控地一直派）
+LEAD_WINDOW="${CCBOX_ORCA_LEAD_WINDOW:-600}"
+LEAD_STARTS=""
+LAST_ROLE=worker
+
+is_lead() { [ -f "$PRIV/lead" ] && [ ! -L "$PRIV/lead" ]; }
+
+lead_rate_ok() {   # 没超过频率就记一笔并返回 0
+  local now t keep="" n=0
+  now="$(date +%s)"
+  for t in $LEAD_STARTS; do
+    if [ $((now - t)) -lt "$LEAD_WINDOW" ]; then keep="$keep $t"; n=$((n + 1)); fi
+  done
+  LEAD_STARTS="$keep"
+  [ "$n" -lt "$LEAD_MAX" ] || return 1
+  LEAD_STARTS="$LEAD_STARTS $now"
+  return 0
+}
+
+flag_kind_lead() {   # $1 子命令，$2 参数名。领导多出来的参数；这里没有的回到 worker 那张表
+  case "$2" in
+    --environment) echo "enum:local"; return ;;
+  esac
+  case "$1 $2" in
+    "send --to") echo dispatch ;;
+    "send --interrupt") echo bool ;;
+    # Orca 叫醒领导时给的命令是 check --run <Run> --terminal <自己>。读的仍然只是自己的信箱
+    "check --run"|"send --run"|"reply --run") echo id ;;
+
+    "run-create --objective") echo text ;;
+    "run-create --retry-request") echo id ;;
+    "run-list --limit"|"worker-read --limit"|"worker-list --limit") echo num ;;
+    "run-list --cursor"|"run-show --cursor"|"worker-read --cursor"|"worker-list --cursor") echo id ;;
+    "run-show --id") echo id ;;
+    "run-show --removed") echo bool ;;
+
+    "task-create --spec"|"task-create --task-title"|"task-create --display-name") echo text ;;
+    "task-create --spec-file") echo file ;;
+    "task-create --deps") echo idjson ;;
+    "task-create --parent"|"task-create --run"|"task-create --retry-request") echo id ;;
+    "task-list --status"|"task-list --run") echo id ;;
+    "task-list --ready"|"task-list --brief") echo bool ;;
+    "task-update --id"|"task-update --status"|"task-update --run") echo id ;;
+    "task-update --result") echo text ;;
+
+    "worker-start --task"|"worker-start --parent"|"worker-start --retry-of"|"worker-start --run"|"worker-start --for") echo id ;;
+    "worker-start --retry-request"|"worker-start --effort") echo id ;;
+    "worker-start --spec"|"worker-start --task-title") echo text ;;
+    "worker-start --spec-file") echo file ;;
+    "worker-start --deps") echo idjson ;;
+    "worker-start --keep-open") echo bool ;;
+    "worker-start --agent") echo agent ;;
+    "worker-start --model") echo model ;;
+    "worker-start --worktree") echo "enum:current,new-child" ;;
+    "worker-start --name") echo name ;;
+
+    "worker-show --dispatch"|"worker-read --dispatch"|"worker-stop --dispatch"|"worker-list --run"|"dispatch-show --task") echo id ;;
+    "worker-release --dispatch"|"worker-keep-open --dispatch") echo id ;;
+    "worker-stop --retry-request"|"worker-release --retry-request"|"worker-keep-open --retry-request") echo id ;;
+    "worker-read --source") echo "enum:auto,transcript,terminal" ;;
+    "worker-list --terminal-state") echo "enum:active,reclaimable,retained,release_pending,release_unknown,released" ;;
+    "dispatch-show --preamble") echo bool ;;
+    *)
+      if in_list "$1" "$LEAD_SUBS"; then
+        case "$2" in
+          --json|--full) echo bool ;;
+          --from) echo strip ;;
+        esac
+      fi ;;
+  esac
+}
+
+policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
+  local n="${#ARGS[@]}" i a v k sub rest part role=worker has_agent="" wt="" has_retry=""
+  OWN_DISPATCH=""
+  OWN_SUB=""
+  START_KEPT_DEFAULT=""
+  if is_lead; then role=lead; fi
+  if [ "$role" != "$LAST_ROLE" ]; then
+    if [ "$role" = lead ]; then log "这个会话被任命为领导：可以派活（只能派给 ${LEAD_AGENTS}）"; else log "这个会话不再是领导"; fi
+    LAST_ROLE="$role"
+  fi
+  DENY=""
+  NOTES=""
+  FINAL=()
+
+  [ "${KIND[0]}" = A ] || { DENY="命令不能以文件开头"; return; }
+  case "${ARGS[0]}" in
+    --version|--help)
+      [ "$n" -eq 1 ] || { DENY="${ARGS[0]} 后面不能再跟别的"; return; }
+      FINAL=("${ARGS[0]}")
+      return ;;
+    skills)
+      # 只读：orca skills get <名字> [--full] [--reference references/<文件>.md]
+      [ "$n" -ge 3 ] && [ "${ARGS[1]}" = get ] && [ "${KIND[1]}" = A ] && [ "${KIND[2]}" = A ] \
+        || { DENY="skills 只能用 skills get <名字>"; return; }
+      case "${ARGS[2]}" in
+        ''|*[!a-z0-9-]*) DENY="skill 名字不对"; return ;;
+      esac
+      FINAL=(skills get "${ARGS[2]}")
+      i=3
+      while [ "$i" -lt "$n" ]; do
+        a="${ARGS[$i]}"
+        [ "${KIND[$i]}" = A ] || { DENY="这里不能放文件"; return; }
+        case "$a" in
+          --full) FINAL+=(--full) ;;
+          --reference)
+            i=$((i + 1))
+            [ "$i" -lt "$n" ] && [ "${KIND[$i]}" = A ] || { DENY="--reference 后面要跟文件名"; return; }
+            v="${ARGS[$i]}"
+            rest="${v#references/}"
+            case "$v" in references/*) ;; *) DENY="--reference 只能是 references/<文件>.md"; return ;; esac
+            case "$rest" in
+              ''|*[!a-z0-9.-]*|.*|*..*) DENY="--reference 只能是 references/<文件>.md"; return ;;
+              *.md) ;;
+              *) DENY="--reference 只能是 references/<文件>.md"; return ;;
+            esac
+            FINAL+=(--reference "$v") ;;
+          *) DENY="skills get 不认识参数 $(clean "$a" 40)"; return ;;
+        esac
+        i=$((i + 1))
+      done
+      return ;;
+    orchestration) ;;
+    *)
+      DENY="只能用 orca orchestration（worker 的那几条）"
+      return ;;
+  esac
+
+  if [ "$n" -eq 1 ]; then FINAL=(orchestration --help); return; fi
+  [ "${KIND[1]}" = A ] || { DENY="子命令的位置不能放文件"; return; }
+  sub="${ARGS[1]}"
+  if [ "$sub" = --help ]; then FINAL=(orchestration --help); return; fi
+  if in_list "$sub" "$WORKER_SUBS"; then
+    :
+  elif [ "$role" = lead ] && in_list "$sub" "$LEAD_SUBS"; then
+    :
+  elif [ "$role" = lead ]; then
+    DENY="领导也不能用 orchestration $(clean "$sub" 40)。能用的：${WORKER_SUBS},${LEAD_SUBS}"
+    return
+  else
+    DENY="worker 不能用 orchestration $(clean "$sub" 40)（派活、建任务、读别人的信箱都是 coordinator 的事）"
+    return
+  fi
+
+  FINAL=(orchestration "$sub")
+  i=2
+  while [ "$i" -lt "$n" ]; do
+    a="${ARGS[$i]}"
+    [ "${KIND[$i]}" = A ] || { DENY="文件内容只能跟在 --body-file 这类参数后面"; return; }
+    if [ "$a" = --help ]; then FINAL=(orchestration "$sub" --help); NOTES=""; return; fi
+    case "$a" in
+      --*=*) DENY="参数和值请分开写（${a%%=*} <值>）"; return ;;
+      --*) ;;
+      *) DENY="多出来一段不认识的内容：$(clean "$a" 40)。带空格的值要加引号；以 - 开头的正文用 --body-file"; return ;;
+    esac
+    k=""
+    if [ "$role" = lead ]; then k="$(flag_kind_lead "$sub" "$a")"; fi
+    [ -n "$k" ] || k="$(flag_kind "$sub" "$a")"
+    case "$k" in
+      "") DENY="orchestration $sub 不能带 $(clean "$a" 40)：$(why_not "$a")"; return ;;
+      bool) FINAL+=("$a"); i=$((i + 1)); continue ;;
+    esac
+
+    # 其余种类都带一个值
+    i=$((i + 1))
+    [ "$i" -lt "$n" ] || { DENY="$a 后面缺值"; return; }
+    v="${ARGS[$i]}"
+    if [ "$k" = file ]; then
+      [ "${KIND[$i]}" = F ] || { DENY="$a 的内容没有传过来"; return; }
+      FINAL+=("$a" "$v")          # v 是桥自己刚写好的临时文件，不是容器给的路径
+      i=$((i + 1))
+      continue
+    fi
+    [ "${KIND[$i]}" = A ] || { DENY="$a 后面不能放文件"; return; }
+    case "$v" in
+      -*) DENY="$a 的值不能以 - 开头。这样的正文写进文件，用 --body-file 传"; return ;;
+    esac
+    case "$k" in
+      strip)
+        case "$a" in
+          --to) NOTES="${NOTES}ccbox: 桥去掉了 --to：这里发的信只会到派活给你的 coordinator。
+" ;;
+          --from) [ "$v" = "$HANDLE" ] || NOTES="${NOTES}ccbox: 桥去掉了 --from：只能以本终端的身份发信。
+" ;;
+        esac ;;
+      text) FINAL+=("$a" "$v") ;;
+      id)
+        ok_id "$v" || { DENY="$a 的值不像一个编号"; return; }
+        if [ "$a" = --retry-of ]; then has_retry=1; fi
+        if [ "$a" = --dispatch ]; then OWN_DISPATCH="$v"; fi
+        FINAL+=("$a" "$v") ;;
+      enum:*)
+        in_list "$v" "${k#enum:}" || { DENY="$a 在这里只能是 ${k#enum:}"; return; }
+        if [ "$a" = --worktree ]; then wt="$v"; fi
+        FINAL+=("$a" "$v") ;;
+      num)
+        case "$v" in
+          ''|*[!0-9]*) DENY="$a 要是一个整数"; return ;;
+        esac
+        [ "${#v}" -le 6 ] || { DENY="$a 太大了"; return; }
+        FINAL+=("$a" "$v") ;;
+      name)
+        case "$v" in
+          ''|.*|*[!A-Za-z0-9._-]*) DENY="$a 只能用字母、数字、点、下划线、连字符，不能以点开头"; return ;;
+        esac
+        [ "${#v}" -le 64 ] || { DENY="$a 太长了"; return; }
+        FINAL+=("$a" "$v") ;;
+      model)
+        case "$v" in
+          # 模型名原样交给 Orca 和对方的 CLI，这里只挡掉不像模型名的写法；[] 留给 opus[1m] 这类写法
+          ''|*[!]A-Za-z0-9_.:/@[-]*) DENY="$a 的值不像一个模型编号"; return ;;
+        esac
+        [ "${#v}" -le 120 ] || { DENY="$a 太长了"; return; }
+        FINAL+=("$a" "$v") ;;
+      idjson)
+        [ -n "$v" ] && [ -z "$(printf '%s' "$v" | tr -d 'A-Za-z0-9_.:, "[]-')" ] && [ "${#v}" -le 4000 ] \
+          || { DENY="$a 要是任务编号组成的 JSON 数组，例如 [\"task_1\",\"task_2\"]"; return; }
+        FINAL+=("$a" "$v") ;;
+      agent)
+        in_list "$v" "$LEAD_AGENTS" || { DENY="只能把活派给装在 ccbox 容器里的 agent：${LEAD_AGENTS}"; return; }
+        has_agent=1
+        FINAL+=("$a" "$v") ;;
+      dispatch)
+        case "$v" in
+          dispatch:*) ok_id "${v#dispatch:}" || { DENY="$a 的值不对"; return; } ;;
+          *) DENY="领导发信只能发给自己派出去的 worker：--to dispatch:<派发编号>。不带 --to 时发给派活给你的那一方"; return ;;
+        esac
+        FINAL+=("$a" "$v") ;;
+      types)
+        case "$v" in
+          ''|*[!a-z_,]*) DENY="$a 的值不对"; return ;;
+        esac
+        FINAL+=("$a" "$v") ;;
+      path)
+        ok_path "$v" || { DENY="$a 只能是相对路径，或项目目录里的路径"; return; }
+        FINAL+=("$a" "$v") ;;
+      paths)
+        rest="$v"
+        while :; do
+          part="${rest%%,*}"
+          ok_path "$part" || { DENY="$a 里的路径只能是相对路径，或项目目录里的路径"; return; }
+          case "$rest" in *,*) rest="${rest#*,}" ;; *) break ;; esac
+        done
+        FINAL+=("$a" "$v") ;;
+      own)
+        [ -n "$HANDLE" ] && [ "$v" = "$HANDLE" ] || { DENY="$a 只能是这个终端自己的 handle"; return; }
+        FINAL+=("$a" "$v") ;;
+      *) DENY="桥的白名单写错了（${k}）"; return ;;
+    esac
+    i=$((i + 1))
+  done
+
+  if [ "$role" = lead ] && in_list "$sub" "$LEAD_OWNED_SUBS"; then
+    [ -n "$OWN_DISPATCH" ] || { DENY="orchestration $sub 要用 --dispatch 指定是哪个 worker"; return; }
+    OWN_SUB="$sub"   # handle() 在执行前向 Orca 核对归属（要跑 orca，不在这里做）
+  fi
+
+  if [ "$sub" = worker-start ]; then   # 只有领导能走到这里
+    [ -n "$has_agent" ] || { DENY="worker-start 要用 --agent 指定让谁干（${LEAD_AGENTS}）"; return; }
+    # 新建的工作区不跑仓库自带的 setup 脚本（Orca 会在宿主机上直接执行它）。现有工作区本来就不跑，也不收这个参数
+    if [ "$wt" = new-child ]; then FINAL+=(--setup skip); fi
+    # Orca 1.4.310：开在新工作区（new-child）的 worker，orca 命令行启动后会自己调一次 keep-open
+    # （回执里的 keepOpenByDefault），终端记成 retained/user_requested，干完不会自动关。提醒领导要自己回收
+    case " ${FINAL[*]} " in *" --keep-open "*) ;; *) [ "$wt" = new-child ] && START_KEPT_DEFAULT=1 ;; esac
+    # 没写 --worktree 时明说用领导自己的工作区，不留给 Orca 去选默认值（重试沿用原来那次的工作区，不加）
+    if [ -z "$wt" ] && [ -z "$has_retry" ]; then FINAL+=(--worktree current); fi
+    lead_rate_ok || { DENY="派得太快了：${LEAD_WINDOW} 秒里最多起 ${LEAD_MAX} 个 worker。等已经派出去的干完再派"; return; }
+  fi
+}
+
+# ------------------------------------------------------------------ 执行和回复
+describe() {   # 把一组参数写成日志里的一行：长的、带空白的值只记长度
+  local a out=""
+  for a in "$@"; do
+    case "$a" in
+      "$PRIV"/*) out="$out <文件 $(( $(wc -c < "$a" 2>/dev/null || echo 0) )) 字节>" ;;
+      *[!A-Za-z0-9_.:,@/=+-]*) out="$out <${#a} 字节>" ;;
+      *)
+        if [ "${#a}" -gt 80 ]; then out="$out <${#a} 字节>"; else out="$out $a"; fi ;;
+    esac
+  done
+  printf '%s' "${out# }"
+}
+
+run_orca() {   # 用 FINAL 跑真的 orca；输出在 $PRIV/out、$PRIV/err，退出码在 RC
+  local opid wpid i
+  : > "$PRIV/out"
+  : > "$PRIV/err"
+  (
+    if [ -n "$ORIG_LC_ALL_SET" ]; then LC_ALL="$ORIG_LC_ALL"; export LC_ALL; else unset LC_ALL; fi
+    # 钉在这台机器的 Orca 上：不管外面的 shell 里设过什么，都不连别的服务器
+    unset ORCA_ENVIRONMENT ORCA_PAIRING_CODE ORCA_REMOTE_PAIRING
+    if [ -n "$PROJ" ]; then cd "$PROJ" 2>/dev/null || cd /; fi
+    exec "$ORCA_BIN" "${FINAL[@]}" </dev/null >"$PRIV/out" 2>"$PRIV/err"
+  ) &
+  opid=$!
+  CUR_OPID="$opid"
+  (
+    i=0
+    while [ "$i" -lt "$CMD_TIMEOUT" ]; do
+      sleep 1
+      kill -0 "$opid" 2>/dev/null || exit 0
+      i=$((i + 1))
+    done
+    : > "$PRIV/timedout"
+    kill -TERM "$opid" 2>/dev/null
+    sleep 2
+    kill -KILL "$opid" 2>/dev/null
+  ) >/dev/null 2>&1 &
+  wpid=$!
+  wait "$opid" 2>/dev/null
+  RC=$?
+  CUR_OPID=""
+  { kill "$wpid"; wait "$wpid"; } >/dev/null 2>&1
+  if [ -e "$PRIV/timedout" ]; then
+    rm -f "$PRIV/timedout"
+    RC=124
+    printf 'ccbox: 这条 orca 命令跑了 %s 秒没结束，桥把它停了。它可能已经生效：不要直接重试，先用 orca orchestration request-show 核对。\n' "$CMD_TIMEOUT" >> "$PRIV/err"
+  fi
+}
+
+reply() {   # $1 请求编号，$2 退出码；正文取自 $PRIV/out、$PRIV/err
+  local o e
+  o="$(head -c "$MAX_OUT" "$PRIV/out" 2>/dev/null | b64e)"
+  e="$(head -c "$MAX_OUT" "$PRIV/err" 2>/dev/null | b64e)"
+  printf '%s %s O:%s E:%s\n' "$1" "$2" "$o" "$e" >&7 2>/dev/null
+}
+
+reply_deny() {   # $1 请求编号，$2 原因
+  : > "$PRIV/out"
+  {
+    printf 'ccbox: 桥没有放行这条命令：%s\n' "$2"
+    printf '容器里的 orca 只转发 worker 用的这几条：orca orchestration send / check / reply / ask / brief / request-show / task-update --note。\n'
+    printf '别的 Orca 操作请把命令写给用户，让他在 Mac 上执行；不要换个写法重试。\n'
+  } > "$PRIV/err"
+  reply "$1" 126
+}
+
+# ------------------------------------------------------------------ 领导管 worker：归属核对和容器确认
+#
+# 读 orca 的 JSON 输出用。Mac 上用系统自带的 osascript（JavaScript）解析，不依赖 jq、python；
+# 别的系统（只在测试时）用 python3。只取字符串值，取不到就返回非 0。
+jget() {   # $1 JSON 文件，$2 键路径（a.b.c）
+  local v
+  if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+    v="$(/usr/bin/osascript -l JavaScript -e '
+ObjC.import("Foundation");
+function run(argv) {
+  var s = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null));
+  if (typeof s !== "string") { throw new Error("read"); }
+  var v = JSON.parse(s), keys = argv[1].split(".");
+  for (var i = 0; i < keys.length; i++) {
+    if (v === null || typeof v !== "object" || !Object.prototype.hasOwnProperty.call(v, keys[i])) { throw new Error("missing"); }
+    v = v[keys[i]];
+  }
+  if (typeof v !== "string") { throw new Error("type"); }
+  return v;
+}' "$1" "$2" 2>/dev/null)" || return 1
+  else
+    v="$(python3 -I -c '
+import json, sys
+v = json.load(open(sys.argv[1], encoding="utf-8"))
+for k in sys.argv[2].split("."):
+    if not isinstance(v, dict) or k not in v:
+        sys.exit(1)
+    v = v[k]
+if not isinstance(v, str):
+    sys.exit(1)
+print(v)' "$1" "$2" 2>/dev/null)" || return 1
+  fi
+  [ -n "$v" ] || return 1
+  printf '%s' "$v"
+}
+
+orca_json() {   # $1 存输出的文件，其余是 orca 的参数。借用 run_orca（它用 FINAL、写 out/err、设 RC），完了把 FINAL 还原
+  local outf="$1" saved
+  shift
+  saved=("${FINAL[@]}")
+  FINAL=("$@")
+  run_orca
+  cp "$PRIV/out" "$outf" 2>/dev/null || : > "$outf"
+  FINAL=("${saved[@]}")
+}
+
+# 空输出仅在查询成功时代表无匹配。只接受唯一、完整的容器 ID。
+docker_ids() {
+  local found
+  found="$("$DOCKER" ps -q --no-trunc --filter "label=ccbox=1" \
+    --filter "label=ccbox.orca.terminal=$1" 2>/dev/null)" || return 1
+  [ -n "$found" ] || return 0
+  case "$found" in *[!a-f0-9]*) return 2 ;; esac
+  [ "${#found}" -eq 64 ] || return 2
+  printf '%s' "$found"
+}
+
+container_note() {
+  NOTES="${NOTES}ccbox: $1
+"
+  log "确认容器：${OWN_DISPATCH} $1"
+}
+
+OWN_WHY=""
+OWN_TERM=""
+OWN_PRE_IDS=""
+OWN_PRE_OK=0
+OWN_RUN=""
+OWN_STATE=""
+own_check() {   # $1 = 派发编号。0 = 它所在的 Run 由本终端协调；顺带记下 worker 的终端和容器
+  local d="$1" run coord
+  OWN_WHY=""
+  OWN_TERM=""
+  OWN_PRE_IDS=""
+  OWN_PRE_OK=0
+  OWN_RUN=""
+  OWN_STATE=""
+  [ -n "$HANDLE" ] || { OWN_WHY="这个终端没有 ORCA_TERMINAL_HANDLE，没法核对"; return 1; }
+  orca_json "$PRIV/own-w.json" orchestration worker-show --dispatch "$d" --json --full
+  [ "$RC" -eq 0 ] || { OWN_WHY="Orca 查不到这个派发（worker-show 退出码 ${RC}）"; return 1; }
+  [ "$(jget "$PRIV/own-w.json" result.dispatch.id)" = "$d" ] || { OWN_WHY="派发回执的编号与请求不符"; return 1; }
+  run="$(jget "$PRIV/own-w.json" result.dispatch.runId)" && ok_id "$run" \
+    || { OWN_WHY="看不出这个派发属于哪个 Run"; return 1; }
+  orca_json "$PRIV/own-r.json" orchestration run-show --id "$run" --json --full
+  [ "$RC" -eq 0 ] || { OWN_WHY="Orca 查不到 Run ${run}（run-show 退出码 ${RC}）"; return 1; }
+  [ "$(jget "$PRIV/own-r.json" result.run.id)" = "$run" ] || { OWN_WHY="Run 回执的编号与请求不符"; return 1; }
+  coord="$(jget "$PRIV/own-r.json" result.run.coordinator_handle)" || coord=""
+  if [ -z "$coord" ] || [ "$coord" != "$HANDLE" ]; then
+    OWN_WHY="这个派发在 Run ${run} 里，那个 Run 不是由这个终端协调的。只能管自己派出去的 worker；别的请用户在 Mac 上处理"
+    return 1
+  fi
+  OWN_TERM="$(jget "$PRIV/own-w.json" result.terminalResource.terminalHandle)" \
+    || OWN_TERM="$(jget "$PRIV/own-w.json" result.worker.agentTerminalHandle)" || OWN_TERM=""
+  case "$OWN_TERM" in ''|*[!A-Za-z0-9_.:-]*) OWN_TERM="" ;; esac
+  OWN_RUN="$run"
+  [ -z "$OWN_TERM" ] || [ "$OWN_TERM" != "$HANDLE" ] || { OWN_WHY="拒绝操作领导自己的终端"; return 1; }
+  if [ -n "$OWN_TERM" ] && [ "$OWN_SUB" != worker-keep-open ]; then
+    if OWN_PRE_IDS="$(docker_ids "$OWN_TERM")"; then OWN_PRE_OK=1; fi
+  fi
+  OWN_STATE="$(jget "$PRIV/own-w.json" result.worker.state)" || OWN_STATE=""
+  return 0
+}
+
+# 在等待后先复核协调者，再复核当前派发、终端及状态。任一字段缺失都不主动停容器。
+still_owns_closed_terminal() {
+  local w="$PRIV/own-w.json" r="$PRIV/own-r.json" state obs
+  orca_json "$r" orchestration run-show --id "$OWN_RUN" --json --full
+  [ "$RC" -eq 0 ] &&
+    [ "$(jget "$r" result.run.id)" = "$OWN_RUN" ] &&
+    [ "$(jget "$r" result.run.coordinator_handle)" = "$HANDLE" ] || return 1
+  orca_json "$w" orchestration worker-show --dispatch "$OWN_DISPATCH" --json --full
+  [ "$RC" -eq 0 ] &&
+    [ "$(jget "$w" result.dispatch.runId)" = "$OWN_RUN" ] &&
+    [ "$(jget "$w" result.dispatch.id)" = "$OWN_DISPATCH" ] &&
+    [ "$(jget "$w" result.terminalResource.ownerDispatchId)" = "$OWN_DISPATCH" ] &&
+    [ "$(jget "$w" result.terminalResource.terminalHandle)" = "$OWN_TERM" ] || return 1
+  is_lead || return 1
+  case "$(jget "$w" result.terminalResource.ownershipState)" in
+    owned|released) ;;
+    *) return 1 ;;
+  esac
+  [ "$(jget "$w" result.terminalResource.retainedReason)" != user_kept ] || return 1
+  state="$(jget "$w" result.terminalResource.releaseState)" || return 1
+  obs="$(jget "$w" result.observation.status)" || return 1
+  case "$obs" in exited|missing) ;; *) return 1 ;; esac
+  case "$state" in
+    released) return 0 ;;
+    not_requested) [ "$OWN_SUB" = worker-stop ] && [ "$(jget "$w" result.worker.state)" = stopped ] ;;
+    *) return 1 ;;
+  esac
+}
+
+CONFIRM_WAIT="${CCBOX_ORCA_CONFIRM_WAIT:-20}"
+confirm_worker_container() {
+  local st obs ids owner why i=0 stop_rc=0
+  if [ "$RC" != 0 ]; then
+    container_note "Orca 回收命令未成功，未主动停止容器。"
+    return 0
+  fi
+  if [ "$OWN_SUB" = worker-stop ]; then
+    case "$OWN_STATE" in
+      succeeded|failed)
+        NOTES="${NOTES}ccbox: 这个 worker 已经干完（${OWN_STATE}），worker-stop 不会关它的终端。要回收用 orca orchestration worker-release --dispatch ${OWN_DISPATCH}。
+"
+        return 0 ;;
+    esac
+  fi
+  [ -n "$OWN_TERM" ] || { NOTES="${NOTES}ccbox: 没拿到这个 worker 的终端编号，没法确认它的容器。
+"; return 0; }
+  while :; do
+    orca_json "$PRIV/own-w.json" orchestration worker-show --dispatch "$OWN_DISPATCH" --json --full
+    if [ "$RC" -ne 0 ]; then
+      container_note "Orca 状态查询失败，无法确认容器，未主动停止。"
+      return 0
+    fi
+    st="$(jget "$PRIV/own-w.json" result.terminalResource.releaseState)" || st=""
+    obs="$(jget "$PRIV/own-w.json" result.observation.status)" || obs=""
+    # Orca 正在关（requested、releasing）：等它关完再下结论，最多 15 秒
+    case "$st/$obs" in
+      requested/live|releasing/live) [ "$i" -lt 15 ] || break; sleep 1; i=$((i + 1)); continue ;;
+    esac
+    break
+  done
+  i=0
+  owner="$(jget "$PRIV/own-w.json" result.terminalResource.ownerDispatchId)" || owner=""
+  why="$(jget "$PRIV/own-w.json" result.terminalResource.retainedReason)" || why=""
+  if [ -n "$owner" ] && [ "$owner" != "$OWN_DISPATCH" ] && ok_id "$owner"; then
+    NOTES="${NOTES}ccbox: 这个 worker 的终端已经交给后续派发 ${owner}（发过后续任务），这次没关它。要回收请对 ${owner} 运行 worker-release。
+"
+    log "确认容器：${OWN_DISPATCH} 的终端现在归 ${owner}，不动容器"
+    return 0
+  fi
+  if [ "$st" = retained ] && [ "$why" = user_kept ]; then
+    NOTES="${NOTES}ccbox: 用户在 Orca 里给这个 worker 点了「保持打开」，Orca 不让领导关它。这是用户的决定，不要再试。
+"
+    log "确认容器：终端 ${OWN_TERM} 被用户保持打开，不动容器"
+    return 0
+  fi
+  case "$st/$obs" in
+    retained/*|*/live) container_note "终端仍保留或在使用中，未主动停止容器。"; return 0 ;;
+    released/*|not_requested/exited|not_requested/missing) ;;
+    *) container_note "终端状态尚未确认，未主动停止容器。"; return 0 ;;
+  esac
+  if [ "$OWN_PRE_OK" != 1 ]; then
+    container_note "操作前 Docker 查询失败或标签匹配不唯一，无法确认容器，未主动停止。"
+    return 0
+  fi
+  if [ -z "$OWN_PRE_IDS" ]; then
+    container_note "没找到这个终端还在运行的容器。旧容器可能没有这个标签，无法确认。"
+    return 0
+  fi
+  while :; do
+    if ! ids="$(docker_ids "$OWN_TERM")"; then
+      container_note "Docker 查询失败或标签匹配不唯一，无法确认容器，未主动停止。"
+      return 0
+    fi
+    if [ -z "$ids" ]; then
+      container_note "已确认：操作前的容器已不在该终端的运行列表中。"
+      return 0
+    fi
+    if [ "$ids" != "$OWN_PRE_IDS" ]; then
+      container_note "终端关联的容器已变化，未停止新容器。"
+      return 0
+    fi
+    [ "$i" -lt "$CONFIRM_WAIT" ] || break
+    sleep 1
+    i=$((i + 1))
+  done
+  if ! still_owns_closed_terminal; then
+    container_note "复核未通过，无法确认终端归属与关闭状态，未主动停止容器。"
+    return 0
+  fi
+  if ! ids="$(docker_ids "$OWN_TERM")" || [ "$ids" != "$OWN_PRE_IDS" ]; then
+    container_note "停止前无法确认唯一的原容器，未执行 docker stop。"
+    return 0
+  fi
+  # 始终绑定操作前的完整 ID。最后一次查询之后启动的替代容器也不能成为目标。
+  "$DOCKER" stop -t 10 "$OWN_PRE_IDS" >/dev/null 2>&1 || stop_rc=$?
+  if ! ids="$(docker_ids "$OWN_TERM")"; then
+    container_note "docker stop 返回 $stop_rc，后续查询失败或匹配不唯一，无法确认退出。"
+  elif [ "$stop_rc" -ne 0 ]; then
+    container_note "docker stop 返回 $stop_rc，未确认成功，请检查原容器。"
+  elif [ -z "$ids" ]; then
+    container_note "已确认：等待 ${CONFIRM_WAIT} 秒后执行了 docker stop，原容器已不在运行列表中。"
+  elif [ "$ids" != "$OWN_PRE_IDS" ]; then
+    container_note "docker stop 后出现新容器，未操作新容器。"
+  else
+    container_note "docker stop 后原容器仍在运行，请检查。"
+  fi
+  return 0
+}
+
+handle() {   # 处理一行请求
+  local line="$1" id n i t v f size
+  T=()
+  IFS=' ' read -r -a T <<< "$line"
+  if [ "${T[0]:-}" != Q ]; then log "忽略一行看不懂的内容（${#line} 字节）"; return 0; fi
+  id="${T[1]:-}"
+  case "$id" in
+    ''|*[!A-Za-z0-9]*) log "忽略：请求编号不合法"; return 0 ;;
+  esac
+  [ "${#id}" -le 32 ] || { log "忽略：请求编号太长"; return 0; }
+
+  ARGS=()
+  KIND=()
+  n=$(( ${#T[@]} - 2 ))
+  if [ "$n" -lt 1 ] || [ "$n" -gt "$MAX_ARGS" ]; then
+    log "拒绝 #$id 参数个数不对（${n}）"
+    reply_deny "$id" "参数个数不对（最多 $MAX_ARGS 个）"
+    return 0
+  fi
+  f=0
+  i=2
+  while [ "$i" -lt "${#T[@]}" ]; do
+    t="${T[$i]}"
+    case "$t" in
+      A:*)
+        case "${t#A:}" in
+          *[!A-Za-z0-9+/=]*) log "拒绝 #$id 参数编码不对"; reply_deny "$id" "参数编码不对"; return 0 ;;
+        esac
+        v="$(printf '%s' "${t#A:}" | b64d; printf x)"
+        v="${v%x}"
+        if [ "${#v}" -gt "$MAX_ARG" ]; then
+          log "拒绝 #$id 单个参数太长（${#v} 字节）"
+          reply_deny "$id" "有一个参数太长（${#v} 字节，上限 ${MAX_ARG}）。长正文写进文件，用 --body-file 传"
+          return 0
+        fi
+        ARGS+=("$v")
+        KIND+=(A) ;;
+      F:*)
+        f=$((f + 1))
+        if [ "$f" -gt 2 ]; then log "拒绝 #$id 文件太多"; reply_deny "$id" "一条命令最多带 2 个文件"; return 0; fi
+        if [ -n "$(printf '%s' "${t#F:}" | tr -d 'A-Za-z0-9+/=' | head -c 1)" ]; then
+          log "拒绝 #$id 文件编码不对"; reply_deny "$id" "文件编码不对"; return 0
+        fi
+        printf '%s' "${t#F:}" | b64d > "$PRIV/f.$f"
+        size=$(( $(wc -c < "$PRIV/f.$f") ))
+        if [ "$size" -gt "$MAX_FILE" ]; then
+          log "拒绝 #$id 文件太大（$size 字节）"
+          reply_deny "$id" "文件太大（$size 字节，上限 ${MAX_FILE}）"
+          return 0
+        fi
+        ARGS+=("$PRIV/f.$f")
+        KIND+=(F) ;;
+      *)
+        log "拒绝 #$id 请求格式不对"
+        reply_deny "$id" "请求格式不对"
+        return 0 ;;
+    esac
+    i=$((i + 1))
+  done
+
+  policy
+  if [ -z "$DENY" ] && [ -n "$OWN_SUB" ]; then
+    own_check "$OWN_DISPATCH" || DENY="$OWN_WHY"
+  fi
+  if [ -n "$DENY" ]; then
+    log "拒绝 #$id ${DENY} | $(describe "${ARGS[@]}")"
+    reply_deny "$id" "$DENY"
+  else
+    run_orca
+    log "放行 #$id $(describe "${FINAL[@]}") → 退出码 $RC"
+    case "$OWN_SUB" in
+      worker-stop|worker-release)
+        # 下面还要跑 orca 和 docker，先把这条命令自己的输出收好
+        mv -f "$PRIV/out" "$PRIV/main.out"; mv -f "$PRIV/err" "$PRIV/main.err"
+        f="$RC"
+        confirm_worker_container
+        mv -f "$PRIV/main.out" "$PRIV/out"; mv -f "$PRIV/main.err" "$PRIV/err"
+        RC="$f" ;;
+    esac
+    if [ -n "$START_KEPT_DEFAULT" ] && [ "$RC" -eq 0 ]; then
+      NOTES="${NOTES}ccbox: 这个 worker 开在新工作区（new-child），Orca 默认一直留着它的终端和容器，干完也不会自动关。验收完、不再给它发后续任务，就 orca orchestration worker-release --dispatch <派发编号> 回收。
+"
+    fi
+    [ -z "$NOTES" ] || printf '%s' "$NOTES" >> "$PRIV/err"
+    reply "$id" "$RC" || { log "回复写不出去，连接断了"; return 1; }
+  fi
+  rm -f "$PRIV"/f.[0-9]*
+  return 0
+}
+
+# ------------------------------------------------------------------ 连接容器
+EXEC_PID=""
+CUR_OPID=""
+cleanup() {
+  exec 7>&- 8<&-
+  [ -z "$CUR_OPID" ] || kill "$CUR_OPID" 2>/dev/null
+  [ -z "$EXEC_PID" ] || kill "$EXEC_PID" 2>/dev/null
+  rm -f "$PRIV/to" "$PRIV/from" "$PRIV/out" "$PRIV/err" "$PRIV"/f.[0-9]* 2>/dev/null
+  rm -f "$PRIV/own-w.json" "$PRIV/own-r.json" "$PRIV/main.out" "$PRIV/main.err" 2>/dev/null
+  # 临时目录由桥自己收掉：从 Orca 启动时 ccbox 已经 exec 成了 docker，没有别人来收。
+  # 只删自己放进去的文件，再删空目录；目录里要是有别的东西，rmdir 会失败，就留着。
+  rm -f "$PRIV/cid" "$PRIV/timedout" "$PRIV/pid" "$PRIV/info" "$PRIV/lead" 2>/dev/null
+  rmdir "$PRIV" 2>/dev/null
+  log "桥退出"
+}
+trap cleanup EXIT
+trap 'exit 0' TERM HUP INT
+trap '' PIPE
+
+container_state() {
+  "$DOCKER" container inspect -f '{{.State.Status}}' "$CID" 2>/dev/null
+}
+
+printf '%s\n' "$$" > "$PRIV/pid" 2>/dev/null     # ccbox lead 靠它判断这个会话还在不在
+log "桥启动：项目 ${PROJ}，终端 ${HANDLE:-（没有 ORCA_TERMINAL_HANDLE）}，orca=$ORCA_BIN${NOTE0:+，$NOTE0}"
+
+# 等 docker 把容器编号写出来（docker run --cidfile）
+i=0
+while [ ! -s "$PRIV/cid" ]; do
+  # $PPID 是启动桥的 ccbox；它 exec 成 docker 之后进程号不变，所以这里盯的就是 docker run
+  kill -0 "$PPID" 2>/dev/null || { log "ccbox 已经退出，容器没起来"; exit 0; }
+  [ "$i" -lt 600 ] || { log "等了 120 秒没等到容器"; exit 1; }
+  sleep 0.2
+  i=$((i + 1))
+done
+CID=""
+i=0
+while [ "$i" -lt 10 ]; do   # 万一正好读到写了一半的文件，多读几次
+  CID="$(head -c 64 "$PRIV/cid" | tr -cd 'a-f0-9')"
+  [ "${#CID}" -ne 64 ] || break
+  sleep 0.2
+  i=$((i + 1))
+done
+[ "${#CID}" -eq 64 ] || { log "容器编号不对"; exit 1; }
+
+mkfifo "$PRIV/to" "$PRIV/from" || { log "建不了管道"; exit 1; }
+connected=""
+tries=0
+gone=0
+while [ "$tries" -lt 300 ]; do
+  tries=$((tries + 1))
+  case "$(container_state)" in
+    running) gone=0 ;;
+    created|restarting|paused) gone=0; sleep 0.2; continue ;;
+    *)   # 查不到：可能是容器已经退出并删掉了，也可能只是 docker 一时没答上来，多问几次
+      gone=$((gone + 1))
+      [ "$gone" -lt 10 ] || { log "容器已经不在了"; exit 0; }
+      sleep 0.2
+      continue ;;
+  esac
+  # 用绝对路径、固定的 PATH：容器里 dev 能写的目录排在 PATH 前面，不能让它顶替这里要跑的程序
+  "$DOCKER" exec -i -u dev -e PATH=/usr/bin:/bin "$CID" /usr/local/bin/orca __relay \
+    < "$PRIV/to" > "$PRIV/from" 2>>"$LOG" &
+  EXEC_PID=$!
+  exec 7>"$PRIV/to" 8<"$PRIV/from"
+  hello=""
+  if IFS= read -r -t 20 hello <&8 && [ "$hello" = "H 1" ]; then connected=1; break; fi
+  exec 7>&- 8<&-
+  kill "$EXEC_PID" 2>/dev/null
+  wait "$EXEC_PID" 2>/dev/null
+  EXEC_PID=""
+  tries=$((tries + 4))
+  sleep 1
+done
+[ -n "$connected" ] || { log "连不上容器里的 orca 替身"; exit 1; }
+log "已连上容器 ${CID:0:12}"
+
+# 一直等容器里发来的请求。每隔一阵没有请求就看一眼容器还在不在：从 Orca 启动时 ccbox 已经
+# exec 成了 docker，没有别人来停这个桥，它得自己发现容器没了。
+IDLE="${CCBOX_ORCA_IDLE:-30}"
+buf=""
+while :; do
+  line=""
+  t0=$SECONDS
+  if IFS= read -r -t "$IDLE" -n "$MAXLINE" line <&8; then
+    line="$buf$line"
+    buf=""
+    if [ "${#line}" -ge "$MAXLINE" ]; then
+      log "容器发来的一行超过 $MAXLINE 字节，断开"
+      break
+    fi
+    [ -n "$line" ] || continue
+    handle "$line" || break
+    continue
+  fi
+  # read 没成功。马上就失败的是通道断了（容器退出、docker exec 结束）；等满了才失败的是这段时间没有请求
+  [ $((SECONDS - t0)) -ge $((IDLE - 1)) ] || break
+  alive=""
+  for _ in 1 2 3; do              # 一时没查到不算数，连着查不到才当容器没了
+    case "$(container_state)" in
+      running|paused|restarting) alive=1; break ;;
+    esac
+    sleep 1
+  done
+  [ -n "$alive" ] || { log "容器已经不在了"; break; }
+  buf="$buf$line"                 # 等满那一刻读到一半的内容留着，接在下一次读到的前面
+  if [ "${#buf}" -ge "$MAXLINE" ]; then
+    log "容器发来的一行超过 $MAXLINE 字节，断开"
+    break
+  fi
+done
+exit 0
