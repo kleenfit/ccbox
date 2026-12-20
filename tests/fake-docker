@@ -1,0 +1,66 @@
+#!/bin/bash
+# fake docker: containers listed in $LAB/containers as "ID TERMINAL exits|stuck|unstoppable"
+echo "docker $*" >> "$LAB/docker-calls.log"
+case "$1 $2" in
+  "container inspect")
+    case "$4" in
+      *ccbox.agent*)
+        # Worktree fixtures append tab-separated project and agent labels.
+        # Docker 29.8 renders an absent Claude label as <no value> unless
+        # guarded by the template. A literal nonempty label always survives.
+        missing='<no value>'
+        case "$4" in
+          *'{{if index .Config.Labels "ccbox.agent"}}'*) missing='' ;;
+        esac
+        LC_ALL=C awk -F '\t' -v cid="$5" -v missing="$missing" '{
+          split($1, info, " ")
+          if ("id:" info[1]=="id:" cid && NF>=2)
+            printf "%s|true|true|true|1|%s|run|%s|%s\n", cid, info[2], $2, (length($3) ? $3 : missing)
+        }' "$LAB/containers" ;;
+      *AutoRemove*)
+        mode=shell; project="$LAB/proj"; tty=true
+        case "$(cat "$LAB/testcase")" in
+          wrong_mode) mode=serve ;;
+          wrong_project) project="$LAB/other" ;;
+          not_tty) tty=false ;;
+          run_session) mode=run ;;
+        esac
+        printf '%s|true|true|%s|1|term_lead|%s|%s\n' "$5" "$tty" "$mode" "$project" ;;
+      *) echo running ;;
+    esac ;;
+  "exec -i") shift; while [ "$1" != "/usr/local/bin/orca" ]; do shift; done; shift; exec bash "$SHIM" "$@" ;;
+  "ps -q")
+    t=""; project=""
+    for a in "$@"; do
+      case "$a" in
+        label=ccbox.orca.terminal=*) t="${a#label=ccbox.orca.terminal=}" ;;
+        label=ccbox.project=*) project="${a#label=ccbox.project=}" ;;
+      esac
+    done
+    if [ -n "$project" ]; then
+      # macOS awk can collate different Chinese paths as equal in en_US.UTF-8.
+      LC_ALL=C awk -F '\t' -v p="$project" -v t="$t" '{
+        split($1, info, " ")
+        if ($2==p && (t=="" || t==info[2])) print info[1]
+      }' "$LAB/containers"
+      exit 0
+    fi
+    if [ -f "$LAB/testcase" ]; then
+      n=$(( $(cat "$LAB/n") + 1 )); echo "$n" > "$LAB/n"
+      trial="$(cat "$LAB/testcase")"
+      case "$trial/$n" in
+        before_fail/1|after_fail/2|between_fail/3|final_fail/4|post_stop_fail/5) exit 1 ;;
+        auto_changed/2|changed/3|changed_last/4) printf '%064d\n' 7; exit 0 ;;
+        auto_many/2|both_ids/3|pre_many/1) printf '%064d\n' 7 ;;
+        pre_empty/1) exit 0 ;;
+        wrong_id/1) echo "invalid"; exit 0 ;;
+      esac
+    fi
+    awk -v t="$t" '$2==t {print $1}' "$LAB/containers" ;;
+  "stop -t")
+    if [ -f "$LAB/testcase" ] && [ "$(cat "$LAB/testcase")" = stop_error ]; then exit 1; fi
+    shift 3; for id in "$@"; do
+      if ! grep -q "^$id .* unstoppable$" "$LAB/containers"; then grep -v "^$id " "$LAB/containers" > "$LAB/c.tmp"; mv "$LAB/c.tmp" "$LAB/containers"; fi
+    done ;;
+  *) echo "fake docker: unsupported $*" >&2; exit 1 ;;
+esac

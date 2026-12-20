@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# fake orca: state in $LAB/state.json; every call logged to $LAB/orca-calls.log
+import json, os, sys, time, subprocess
+LAB = os.environ["LAB"]; st_path = f"{LAB}/state.json"
+args = sys.argv[1:]
+with open(f"{LAB}/orca-calls.log", "a") as f:
+    f.write(os.environ.get("ORCA_TERMINAL_HANDLE", "-") + " " + " ".join(args) + "\n")
+st = json.load(open(st_path))
+from pathlib import Path
+case = Path(LAB) / "testcase"
+trial = case.read_text().strip() if case.exists() else ""
+def save(): json.dump(st, open(st_path, "w"))
+def flag(n):
+    return args[args.index(n) + 1] if n in args else None
+def out(obj):
+    if "--json" in args:
+        print(json.dumps({"id": "x", "ok": True, "result": obj, "_meta": {"runtimeId": "r"}}, indent=2))
+    else:
+        print(" ".join(f"{k}={v}" for k, v in obj.items()))
+def containers_exit(term, delay=1.5):
+    # terminal closed -> containers of that terminal that honour SIGHUP exit shortly after
+    if f" {term} exits\n" not in (Path(LAB) / "containers").read_text():
+        return
+    subprocess.Popen(["bash", "-c", 'sleep "$1"; grep -v -F " $2 exits" "$LAB/containers" > "$LAB/c.tmp"; mv "$LAB/c.tmp" "$LAB/containers"', "sh", str(delay), term])
+if args[:1] == ["terminal"] and flag("--terminal") == "term_lead":
+    closing = (Path(LAB) / "closing").exists()
+    if args[1] == "show":
+        if closing and trial == "show_error": sys.exit(1)
+        out({"terminal": {"handle": "term_lead", "ptyId": "qa repo/工作树",
+                          "incarnationId": "other" if closing and trial == "new_pty" else "original"}})
+    elif args[1] == "read":
+        if closing and trial == "revoke_late":
+            (Path(LAB) / "priv-lead/lead").unlink(missing_ok=True)
+        pending = Path(LAB) / "pending"
+        live = not closing or trial == "live" or pending.exists()
+        if closing: pending.unlink(missing_ok=True)
+        out({"terminal": {"handle": "term_lead", "status": "running" if live else "exited"}})
+    else: sys.exit(2)
+    sys.exit(0)
+if args[:2] == ["terminal", "show"]:
+    out({"terminal": {"handle": flag("--terminal"), "ptyId": "pty",
+                      "incarnationId": "other" if trial == "wrong_instance" else "original"}})
+    sys.exit(0)
+if args[:2] == ["terminal", "read"]:
+    out({"terminal": {"handle": flag("--terminal"),
+                      "status": "running" if trial == "still_live" else "exited"}})
+    sys.exit(0)
+if args[:1] != ["orchestration"]:
+    print("fake orca: unsupported", file=sys.stderr); sys.exit(2)
+sub = args[1]; d = flag("--dispatch")
+if "--help" in args:
+    print(f"usage: orca orchestration {sub} ..."); sys.exit(0)
+if sub == "worker-show":
+    w = st["dispatches"].get(d)
+    if not w: print(json.dumps({"ok": False, "error": {"code": "dispatch_not_found"}}), file=sys.stderr); sys.exit(1)
+    owner = w.get("owner", d)
+    o = st["dispatches"].get(owner, w)
+    if "--full" not in args or trial=="compact_worker":
+        record={"dispatchId":d, "runId":w["run"], "state":w["state"], "liveness":o["obs"]}
+        if owner!=d: record["handedOnTo"]=owner
+        else: record.update(terminal=o["term"], terminalState=o["release"])
+        out(record)
+        sys.exit(0)
+    instance = "pty:original"
+    worker_dispatch = d
+    if trial:
+        q = Path(LAB) / "queries"
+        n = int(q.read_text()) + 1
+        q.write_text(str(n))
+        if n >= 3:
+            if trial == "wrong_dispatch": worker_dispatch = "ctx_follow"
+            if trial == "changed_instance": instance = "pty:other"
+            if trial == "changed_terminal": o["term"] = "term_other"
+            if trial == "revoked": (Path(LAB) / "priv-lead/lead").unlink(missing_ok=True)
+            if trial == "owner_changed": owner = "ctx_follow"
+            if trial == "run_changed": w["run"] = "run_B"
+            if trial == "status_changed": o["obs"] = "live"
+            if trial == "user_owned_late": o.update(ownership="user_owned")
+            if trial == "external_late": o.update(ownership="external")
+            if trial == "unknown_ownership": o.update(ownership=None)
+            if trial == "user_kept_late": o.update(release="retained", reason="user_kept")
+    identity = {"id": "wtr_fixture", "endpointId": "r", "endpointIncarnation": instance}
+    if trial.startswith("identity_"):
+        _, change, key = trial.split("_")
+        if change == "omit":
+            del identity[key]
+        elif change == "late":
+            if n >= 3: identity[key] = None
+        elif change == "swap":
+            if n >= 3: identity[key] = "other"
+        else:
+            identity[key] = {"empty": "", "null": None, "space": "  ", "number": 1}[change]
+    out({"dispatch": {"id": d, "runId": w["run"], "progressNote": 'x \\"runId\\": \\"run_EVIL\\"'},
+         "worker": {"dispatchId": worker_dispatch, "agentTerminalHandle": w["term"], "state": w["state"]},
+         "handedOnTo": None if owner == d else owner,
+         "terminalResource": {**identity,
+                              "ownershipState": o.get("ownership", "released" if o["release"] == "released" else "owned"), "terminalHandle": o["term"], "releaseState": o["release"], "retainedReason": o.get("reason"), "ownerDispatchId": owner},
+         "observation": {"status": o["obs"], "terminalHandle": o["term"]}})
+elif sub == "run-show":
+    r = flag("--id")
+    if r not in st["runs"]: sys.exit(1)
+    if "--full" not in args or trial=="compact_run":
+        out({"runId":r, "objective":"o", "removedWork":{}})
+        sys.exit(0)
+    if trial == "coordinator_changed" and int((Path(LAB)/"queries").read_text()) >= 2:
+        st["runs"][r] = "term_other"
+    out({"run": {"id": r, "objective": "o", "coordinator_handle": None if trial=="unbound_run" else st["runs"][r]}})
+elif sub == "worker-release":
+    if trial == "orca_failed": sys.exit(1)
+    if trial == "retained_again":
+        out({"dispatchId": d, "state": "retained", "processAction": "none"})
+        sys.exit(0)
+    w = st["dispatches"][d]
+    if w["state"] not in ("succeeded", "failed", "stopped", "abandoned"):
+        print("dispatch_inactive: only a settled worker can release", file=sys.stderr); sys.exit(1)
+    if w.get("owner", d) != d: out({"dispatchId": d, "state": "retained", "reason": "ownership_transferred", "processAction": "none"})
+    elif w["release"] == "released": out({"dispatchId": d, "state": "already_released", "processAction": "none"})
+    elif w.get("reason") == "user_kept": out({"dispatchId": d, "state": "retained", "reason": "user_kept", "processAction": "none"})
+    elif w.get("slow"):
+        w["release"] = "releasing"; w.pop("reason", None); save()
+        subprocess.Popen(["python3", "-c", f"import json,time;time.sleep(3);p='{st_path}';s=json.load(open(p));x=s['dispatches']['{d}'];x['release']='released';x['obs']='missing';json.dump(s,open(p,'w'))"])
+        containers_exit(w["term"], 4)
+        out({"dispatchId": d, "state": "release_pending", "processAction": "none"})
+    else:
+        w["release"] = "released"
+        w["obs"] = "identity_changed" if trial in ("exited_on_stop", "exit_record", "wrong_instance", "still_live", "changed_stuck") else "missing"
+        w.pop("reason", None)
+        save()
+        containers_exit(w["term"], 0.1 if d == "ctx_auto" else 1.5)
+        out({"dispatchId": d, "state": "released", "processAction": "closed_agent_terminal"})
+elif sub == "worker-stop":
+    w = st["dispatches"][d]
+    if trial == "stop_failed": sys.exit(1)
+    if w["state"] not in ("active", "ready"): out({"dispatchId": d, "processAction": "none"})
+    else:
+        if trial != "not_stopped":
+            w["state"] = "stopped"
+        w["obs"] = "live" if trial == "retained_live" else "missing"
+        if trial == "exited_on_stop":
+            w["obs"] = "identity_changed"
+            containers_exit(w["term"], 0)
+        save()
+        if w["release"] != "retained":
+            containers_exit(w["term"])
+        out({"dispatchId": d, "processAction": "closed_agent_terminal"})
+elif sub == "worker-keep-open":
+    w = st["dispatches"][d]; w["release"] = "retained"; w["reason"] = "user_requested"; save()
+    out({"dispatchId": d, "state": "retained", "reason": "user_requested", "processAction": "none"})
+elif sub == "worker-start":
+    out({"dispatchId": "ctx_new", "state": "ready", "keepOpenByDefault": flag("--worktree") == "new-child"})
+elif sub in ("send", "check", "worker-list"):
+    out({"ok": "yes", "sub": sub})
+else:
+    out({"sub": sub, "help": "--help" in args})

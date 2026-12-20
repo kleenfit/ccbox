@@ -1,0 +1,561 @@
+"""Owner-only recovery. Historical records locate a target; they never grant authority."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+sys.path.append(str(Path(__file__).resolve().parent))
+import org_policy as policy
+from org_state import ROOT, Local, commit, locked, marked, safe_env, verify
+from grant_dispatch import cid_for
+from worktree_dispatch import INSPECT, LABELS, docker
+from worktree_host import Host, Refused, decode, directory, require, selector, token
+
+CLIENT = {"codex": "codex", "claude": "claude", "antigravity": "agy", "cursor": "cursor-agent"}
+HOME = {"codex": ".codex", "claude": ".claude", "antigravity": ".gemini", "cursor": ".cursor"}
+RESUME = {"codex": "resume", "claude": "--resume", "antigravity": "--conversation", "cursor": "--resume"}
+EFFORT = ("low", "medium", "high", "xhigh", "max")
+ERRORS = (OSError, Refused, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError)
+
+
+def native_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", value))
+
+
+def metadata(agent, volume, separate, isolation, ro, rw, args):
+    """Parse only a few known switches. Discard prompts, arbitrary -c, secrets and raw argv."""
+    agent = "antigravity" if agent == "agy" else agent
+    rec = dict(source="container", volume=volume, separate=separate, sessionId=None,
+               verified=False, version=None, isolated=None, model=None, effort=None,
+               daemonPreference=isolation or None, explicitNoDaemon=False,
+               mounts=[["ro", p] for p in ro] + [["rw", p] for p in rw], delegated=[])
+    keys = {"codex": ("resume",), "claude": ("--session-id","--resume","-r"),
+            "antigravity": ("--conversation","--resume","-r"), "cursor": ("--resume",)}
+    i, awaiting_id = 0, False
+    while i < len(args):
+        flag, sep, val = args[i].partition("=")
+        i += 1
+        if flag == "--":
+            break
+        if flag == "resume" and agent == "codex":
+            if sep or awaiting_id or rec["sessionId"]:
+                rec["custom"] = True
+            awaiting_id = True
+            continue
+        if not flag.startswith("-"):
+            if awaiting_id and native_id(flag) and not sep:
+                rec["sessionId"] = flag
+                awaiting_id = False
+                continue
+            break  # positional prompt
+        if flag == "--no-daemon" and agent == "codex" and not sep:
+            rec["explicitNoDaemon"] = True
+            continue
+        if not sep and (flag in ("--dangerously-skip-permissions", "--force") or
+                        (agent == "codex" and flag in ("--yolo", "--dangerously-bypass-approvals-and-sandbox"))):
+            rec["approvalOverride"] = True  # never replay these permissions
+            continue
+        if flag in ("--no-alt-screen","--disable-auto-update") or (
+                agent == "claude" and flag in ("-c","--continue")):
+            continue
+        if flag not in (*keys[agent], "--model","-m","--effort","--config","-c"):
+            rec["custom"] = True
+            continue
+        if not sep:
+            if i == len(args):
+                break
+            if args[i].startswith("-"):
+                rec["custom"] = True
+                continue
+            val = args[i]
+            i += 1
+        if flag in keys[agent]:
+            if native_id(val) and not rec["sessionId"]:
+                rec["sessionId"] = val
+            else:
+                rec["custom"] = True
+        elif flag in ("--model","-m") and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:/@\[\]-]{0,119}", val):
+            rec["model"] = val
+        elif flag == "--effort" and val in EFFORT:
+            rec["effort"] = val
+        elif flag in ("-c", "--config") and agent == "codex":
+            effort = re.fullmatch(r'''model_reasoning_effort=["']?([a-z]+)["']?''', val)
+            if effort and effort[1] in EFFORT:
+                rec["effort"] = effort[1]
+            elif val != "check_for_update_on_startup=false":
+                rec["custom"] = True
+        else:
+            rec["custom"] = True
+    return rec
+
+
+def volume_id(host, name):
+    require(re.fullmatch(r"ccbox-[a-z0-9-]+",name))
+    value = docker(host, "volume","inspect","-f","{{.Name}}|{{.Driver}}|{{.CreatedAt}}|{{.Mountpoint}}",name)
+    fields = value.split("|")
+    require(len(fields)==4 and fields[:2]==[name,"local"] and all(fields))
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def mount_identity(mounts):
+    ordered = sorted(mounts, key=lambda m: m["Destination"])
+    return hashlib.sha256(json.dumps(ordered, sort_keys=True).encode()).hexdigest()
+
+
+def container(host, row, name):
+    fmt = INSPECT + "\n{{.Image}}\n{{.State.StartedAt}}\n{{json .Mounts}}"
+    fields, image, started, mounts = docker(host, "container","inspect","-f",fmt,row["cid"]).splitlines()
+    require(fields=="|".join([row["cid"],"true","true","true","1",row["term"],"run",
+                              row["project"],LABELS[row["agent"]]]), "容器标签或状态不符")
+    require(re.fullmatch(r"sha256:[a-f0-9]{64}",image) and started)
+    mounts = decode(mounts.encode())
+    volumes = [(m["Name"],m["Destination"]) for m in mounts if m["Type"]=="volume"]
+    require(volumes==[(name, "/home/dev/"+HOME[row["agent"]])], "配置卷不符")
+    return dict(image=image, containerStart=started, volumeIdentity=volume_id(host,name),
+                mountIdentity=mount_identity(mounts))
+
+
+def capture(row, host, launch):
+    rec = row["recovery"] = launch["recovery"]
+    try:
+        rec["gitConfigIdentity"] = launch.get("gitConfigIdentity")
+        rec.update(container(host,row,rec["volume"]))
+        rec["engine"] = docker(host,"info","-f","{{.ID}}")
+        require(rec["engine"])
+    except ERRORS:
+        rec["unconfirmed"] = True
+
+
+def probe(host, row, expected, mode):
+    from session_probe import PROBE
+    if mode=="live" and row.get("native") and row["agent"]=="codex":
+        mode="continuation"
+    out = docker(host,"exec","-u","dev",row["cid"],"/usr/bin/python3","-ISB","-X","utf8",
+                 "-c", PROBE, row["agent"], row["project"], expected or "", mode)
+    result = decode(out.encode())
+    require(result["verified"] is True and native_id(result["sessionId"])
+            and (not expected or result["sessionId"]==expected), "未证实原生会话、目录或写锁")
+    return result
+
+
+def observe(row):
+    if not row.get("recovery") or row["recovery"].get("unconfirmed"):
+        return
+    # Detached only to survive loss of the foreground. docker wait observes
+    # this one immutable CID, including a normal --rm exit, without polling ps.
+    subprocess.Popen([sys.executable,"-ISB","-X","utf8",str(Path(__file__).resolve()),row["id"]],
+                     env=safe_env(), cwd=ROOT, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def update(sid, cid, **changes):
+    with locked() as s:
+        row = s["sessions"][sid]
+        require(row["cid"]==cid)
+        rec = row["recovery"]
+        if all(rec.get(k)==v for k,v in changes.items()):
+            return
+        rec.update(changes)
+        if rec.get("resumedFrom") and not rec.get("outcome") and (rec.get("verified") or "exitCode" in rec):
+            ok = rec.get("verified") and row["status"]=="active"
+            rec["outcome"] = "confirmed" if ok else "failed"
+            notify(s,s["sessions"][rec["resumedFrom"]],"原会话续接" if ok else "续接未确认",
+                   dict(role=row["role"],manager=row.get("manager"),status=rec["outcome"]),
+                   sid, "ok" if ok else "failed")
+            return
+        s["version"] += 1
+        commit(s)
+
+
+def watch(sid):
+    with locked() as s:
+        row = s["sessions"][sid]
+        require(row["root"]==str(ROOT) and marked(row))
+    rec, cid = row["recovery"], row["cid"]
+    host = Local(row["runtime"],row["project"])
+    exe = os.environ.get("CCBOX_ORCA_DOCKER") or shutil.which("docker")
+    wait = subprocess.Popen([exe, "wait", cid],stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, env=host.env)
+    try:
+        version = None
+        try:
+            line = docker(host,"exec","-u","dev","-w","/home/dev",cid,
+                          "/usr/local/bin/"+CLIENT[row["agent"]],"--version")
+            match = re.fullmatch(r"(?:codex-cli )?(\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?)(?: \(Claude Code\))?",line.strip())
+            if match:
+                version = match[1]
+                update(sid,cid,version=version)
+        except ERRORS:
+            pass
+        # Even custom launchers and native Dispatches benefit from identification.
+        # The eligibility checks below still prohibit replaying their options.
+        if row["agent"] in ("codex","claude"):
+            # Never silently retarget after /new, /resume or /clear. If the
+            # proof changes, suspend eligibility until the same writer returns.
+            delay = 1
+            expected = rec["sessionId"]
+            verified = False
+            while wait.poll() is None:
+                try:
+                    host.deadline = time.monotonic()+10
+                    proof = probe(host,row,expected,"live")
+                    v = proof.get("version") or version
+                    require(v and (not version or version==v) and re.fullmatch(r"[0-9a-zA-Z.+-]{1,64}",v))
+                    expected = proof["sessionId"]
+                    if not verified:
+                        update(sid,cid,sessionId=expected,version=v,verified=True,
+                               process=proof.get("process"), writer=proof.get("writer"),
+                               initialTurn=proof.get("turn"),
+                               isolated=proof.get("isolated") is True if row["agent"]=="codex" else None)
+                    verified = True
+                    delay = 60
+                except ERRORS:
+                    if verified and wait.poll() is None:
+                        update(sid,cid,verified=False)
+                        verified = False
+                try:
+                    wait.wait(timeout=delay)
+                except subprocess.TimeoutExpired:
+                    delay = 60 if verified else min(30,delay*2)
+    finally:
+        out = wait.communicate()[0].strip()
+        if wait.returncode == 0 and out.isdigit():
+            update(sid,cid,exitCode=int(out),exitAt=time.time())
+
+
+def resume_args(agent, rec):
+    sid = rec.get("sessionId")
+    require(agent in RESUME and native_id(sid), "缺少精确的原生会话号")
+    args = []
+    if rec.get("model"):
+        require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:/@\[\]-]{0,119}", rec["model"]))
+        args.extend(["--model",rec["model"]])
+    if rec.get("effort"):
+        effort = rec["effort"]
+        require(effort in EFFORT and agent != "cursor")
+        args.extend(["-c",f'model_reasoning_effort="{effort}"'] if agent == "codex"
+                    else ["--effort",effort])
+    # Explicit flags from a previous launch are historical. A new launch
+    # samples the current isolation preference; never copy approvals or -c.
+    return [*args,RESUME[agent],sid]
+
+
+def match_runtime(host, row):
+    rec = row["recovery"]
+    require(rec.get("engine") and docker(host,"info","-f","{{.ID}}")==rec["engine"],
+            "Docker 引擎已变化")
+    require(volume_id(host,rec["volume"])==rec["volumeIdentity"], "原配置卷不存在或已更换")
+
+
+def terminal(host, row):
+    t = host.call("terminal","show","--terminal",row["term"])["terminal"]
+    require(t["handle"]==row["term"] and t["executionHostId"]=="local"
+            and t["worktreeId"]==row["tree"] and t["worktreePath"]==row["project"]
+            and t["ptyId"] and t["incarnationId"]
+            and t["ptyId"]+":"+t["incarnationId"]==row["instance"], "终端实例不符")
+    return t
+
+
+def evidence(host, row):
+    # Never infer death from a failed lookup or a different Docker context.
+    rec = row["recovery"]
+    match_runtime(host,row)
+    found = docker(host,"ps","-aq","--no-trunc","--filter","id="+row["cid"])
+    term_cid = cid_for(host,row["term"])
+    if found:
+        require(found==term_cid==row["cid"], "原容器状态冲突或仍在停止")
+        meta = container(host,row,rec["volume"])
+        require(all(rec.get(k)==v for k,v in meta.items()) and "exitCode" not in rec,
+                "容器实例变化或退出记录冲突")
+    else:
+        require(not term_cid,"原终端已有其他容器")
+    try:
+        t = terminal(host,row)
+        result = host.call("terminal","read","--terminal",row["term"],"--limit","1")["terminal"]
+        require(result["handle"]==row["term"])
+    except ERRORS as exc:
+        raise Refused(("容器仍在，" if found else "")+"原终端或运行时未核实，禁止重启") from exc
+    if result["status"]=="running" and t["connected"] and not t["orphaned"] and found:
+        return "active"
+    require(result["status"]=="exited" and t["connected"] is False and t["writable"] is False,
+            "原终端失联或仍占用，禁止重复启动")
+    return "detached" if found else "exited"
+
+
+def conflicts(s, row):
+    rec = row["recovery"]
+    for other in s["sessions"].values():
+        if other["id"]==row["id"] or other["status"] not in ("active","closing"):
+            continue
+        data = other.get("recovery",{})
+        require(not (rec.get("sessionId") and data.get("sessionId")==rec["sessionId"]
+                     and other["agent"]==row["agent"])
+                and other["worktree"]!=row["worktree"] and other["project"]!=row["project"],
+                "会话或工作树已占用")
+    for op in s["starts"].values():
+        require(not (op["state"] in ("pending","authorized") and op["tree"]==row["worktree"]),
+                "工作树有未决启动，先核实原回执")
+
+
+def decide(s, row):
+    rec = row.get("recovery",{})
+    def blocked(status, reason):
+        return "blocked",status,reason
+    if row["status"]=="closed":
+        return blocked("已回收","已主动关闭或已结清")
+    if rec.get("handedTo"):
+        return blocked("已交接","已由 Owner 确认新会话交接")
+    if rec.get("resumedBy"):
+        result = s["sessions"].get(rec["resumedBy"],{}).get("recovery",{}).get("outcome")
+        if result=="confirmed":
+            return blocked("已续接","原会话已按 ID 续接")
+        return blocked("续接未确认","请核实新容器、原生会话和放行回执")
+    if row["status"]=="closing" or rec.get("claim"):
+        return blocked("已处理或冻结","先核实关闭或恢复回执")
+    if rec.get("source")!="container" or rec.get("unconfirmed") or row["root"]!=str(ROOT):
+        return blocked("身份不明","缺少本版宿主容器记录，宿主会话请在原宿主核验")
+    if (row.get("job") or {}).get("state") in ("accepted","submitted"):
+        return blocked("已交付","不能恢复已提交或已验收的任务")
+    if rec.get("exitCode") in (0,130,143):
+        return blocked("正常退出" if rec["exitCode"]==0 else "已停止","保留历史，不重新启动")
+    host = Local(row["runtime"],row["project"])
+    mode = evidence(host,row)
+    if mode=="active":
+        if row["status"]=="active" and marked(row):
+            return blocked("仍在运行","返回原 Orca 标签页，不能重复启动")
+        return blocked("容器仍在","原终端仍在线，桥失联，请回原标签页")
+    if row.get("native") or row.get("custody") or rec.get("handoff"):
+        return blocked("原生待核","派发归属未解除，请原协调者复核任务、停止和回收")
+    if row.get("busy") or row.get("pending"):
+        return blocked("指令未决","先核实旧操作")
+    if row["status"]!="lost" and not (mode=="detached" and detached_worker(row)):
+        return blocked("正在结算","等待原桥确认退出后刷新")
+    if rec.get("mounts") or rec.get("delegated"):
+        scope = rec.get("mounts",[])+rec.get("delegated",[])
+        return blocked("需重新授权","额外挂载尚未重新授予 "+", ".join(mode+" "+p for mode,p in scope))
+    if mode=="detached":
+        if rec.get("attached"):
+            return blocked("正在重连","已有重连占用")
+        conflicts(s,row)
+        return "reconnect","容器仍在","原 PTY 已退出，仅将本终端接回原容器，不重启或重新任命"
+    if "exitCode" not in rec:
+        return blocked("退出未明","缺少原容器退出回执，请人工核实")
+    if row["agent"] not in ("codex","claude"):
+        return blocked("仅手工核实","缺少客户端写锁和历史证明，请核实原 ID 和配置卷")
+    if rec.get("custom"):
+        return blocked("需人工核实","特殊参数或自定义配置不能自动重建")
+    if not rec.get("verified") or not native_id(rec.get("sessionId")) or not rec.get("version"):
+        return blocked("缺少证据","未核实原生会话 ID 或版本，不能按目录猜测")
+    conflicts(s,row)
+    require(not docker(host,"ps","-q","--filter","label=ccbox.project="+row["project"]),
+            "工作树已被其他容器占用")
+    return "resume","异常退出","按原 ID 新开 Worker，重新核实历史和写锁，不继承任命、任务或审批豁免"
+
+
+def describe(s,row):
+    rec = row.get("recovery",{})
+    try:
+        action,status,reason = decide(s,row)
+    except ERRORS as e:
+        action,status = "blocked","待核实"
+        reason = str(e) if isinstance(e, Refused) else "无法核实原始实例"
+    return dict(id=row["id"], agent=row["agent"], project=row["project"], role=row["role"],
+                status=status, reason=reason, action=action, sessionId=rec.get("sessionId"),
+                source=rec.get("source"), version=rec.get("version"), volume=rec.get("volume"),
+                manager=rec.get("previousManager",row.get("manager")), native=row.get("custody"),
+                worktree=row.get("worktree"), branch=row.get("branch"), terminal=row.get("term"),
+                exitCode=rec.get("exitCode"), resumedBy=rec.get("resumedBy"), handedTo=rec.get("handedTo"),
+                verified=rec.get("verified"), isolated=rec.get("isolated"), model=rec.get("model"),
+                effort=rec.get("effort"), job=(row.get("job") or {}).get("id"),
+                runtime=row.get("runtime"), instance=row.get("instance"), cid=row.get("cid"))
+
+
+def inventory(s, include_all=False):
+    items=[]
+    for row in reversed(list(s["sessions"].values())):
+        if row["status"]=="closed" and not include_all:
+            continue
+        item = describe(s,row)
+        if include_all or item["status"] not in ("仍在运行","正常退出","已交付","已停止","已续接","已交接"):
+            items.append(item)
+    return dict(version=s["version"],sessions=items)
+
+
+def notify(s, row, event, after, new_id=None, result="ok"):
+    rec = row["recovery"]
+    before = dict(role=row["role"],manager=rec.get("previousManager"),status=row["status"])
+    policy._record(s,None,event,row["id"],before,after,
+                   [new_id,rec.get("previousManager"),row.get("manager"),after.get("manager")],result=result)
+    s["version"] += 1
+    commit(s)
+
+
+def handoff(s, previous, target):
+    """Owner acknowledges a separate, already-running replacement. No history or rights move."""
+    old, new = s["sessions"][previous], s["sessions"][target]
+    rec, now = old["recovery"], new["recovery"]
+    require(previous!=target and old["status"]=="lost" and old["root"]==str(ROOT)
+            and not old.get("native") and not old.get("custody") and not old.get("busy")
+            and not old.get("pending") and not rec.get("handoff") and not rec.get("unconfirmed")
+            and rec.get("source")=="container" and rec.get("exitCode") not in (None,0,130,143)
+            and not any(rec.get(k) for k in ("attached","claim","resumedBy","handedTo"))
+            and (old.get("job") or {}).get("state") not in ("accepted","submitted"),
+            "原会话未确认异常退出，或仍有派发及待核事项")
+    require(new["role"]=="worker" and not any(new.get(k) for k in ("native","pending","manager","job","busy"))
+            and not now.get("handedFrom") and not now.get("resumedFrom") and not now.get("unconfirmed")
+            and new["created"]>rec["exitAt"] and now["engine"]==rec["engine"]
+            and all(old[k]==new[k] for k in ("runtime","common","project","worktree","tree",
+                                              "branch","device","inode"))
+            and all(old[k]!=new[k] for k in ("term","cid","instance"))
+            and now["verified"] and native_id(now["sessionId"]) and now["sessionId"]!=rec["sessionId"],
+            "需要在同一工作树重新启动、已核实且未接任务的独立 Worker")
+    conflicts(s,new)
+    host = verify(new, True)
+    require(evidence(host,old)=="exited" and not host.native(old["term"])
+            and evidence(host,new)=="active", "新旧终端或归属未核实")
+    probe(host,new,now["sessionId"],"live")
+    rec["handedTo"], now["handedFrom"] = target, previous
+    notify(s,old,"新会话交接",dict(role="worker",manager=None,status="仅交接文件，不续接历史或授权"),target)
+    return dict(state="handoff",previous=previous,session=target)
+
+
+def authorize_resume(s, place, old, new):
+    from org_state import record
+    rec, now = old["recovery"], new["recovery"]
+    require(old["status"]=="lost" and rec["claim"] and not rec.get("resumedBy"))
+    require(not new["native"] and not now.get("unconfirmed") and new["id"]!=old["id"]
+            and new["cid"]!=old["cid"] and new["agent"]==old["agent"]
+            and new["instance"]!=old["instance"] and new["term"]!=old["term"]
+            and not now.get("mounts") and not now.get("delegated") and not now.get("custom")
+            and not now.get("approvalOverride") and not new.get("manager") and not new.get("job")
+            and all(old[k]==new[k] for k in ("runtime","tree","worktree","branch","common","project",
+                                              "device","inode"))
+            and all(rec.get(k)==now.get(k) for k in ("model","effort","separate"))
+            and all(rec[k]==now[k] for k in ("engine","volume","volumeIdentity","image","sessionId")),
+            "恢复目标或原始环境发生变化")
+    require(evidence(place,old)=="exited" and not place.native(old["term"]),
+            "原会话已恢复或原生归属发生变化")
+    proof = probe(place,new,rec["sessionId"],"history")
+    require(not proof.get("version") or proof["version"]==rec["version"],"历史客户端版本不匹配")
+    now["resumedFrom"] = old["id"]
+    new["role"] = "worker"
+    # No transfer of dispatch, manager, messages, capabilities or login choice.
+    rec["resumedBy"] = new["id"]
+    record(s,new,None)
+    notify(s,old,"原会话续接待确认",dict(role="worker",manager=None,status="核对客户端"),
+           new["id"],"pending")
+
+
+class Attach(Exception):
+    """Unwind the UI and release its lock before attaching the Owner's TTY."""
+
+
+def detached_worker(row):
+    # Unlike a managed Leader, a Worker bridge may outlive its original PTY.
+    return (row["status"]=="active" and row["role"]=="worker" and marked(row)
+            and not any(row.get(k) for k in ("manager","job","native","busy","pending")))
+
+
+def recover(s, sid, isolation=None):
+    from org_spawn import Placement, launch
+    row = s["sessions"][sid]
+    require(row["id"]==sid)
+    action, status, reason = decide(s,row)
+    require(action!="blocked",status+"，"+reason)
+    rec = row["recovery"]
+    require(isolation is None or (row["agent"]=="codex" and isolation in ("on","off")
+                                   and action=="resume"),"仅恢复 Codex 时接受单次后台设置")
+    if action=="reconnect":
+        require(sys.stdin.isatty() and sys.stdout.isatty(),"重连需要交互终端")
+        rec["attached"] = os.getpid()
+        s["version"] += 1
+        commit(s)
+        raise Attach(sid)
+    value = selector({"instanceId":row["worktree"]})
+    place = Placement(row,value,resuming=True)
+    try:
+        tree = place.target
+        require(str(place.common)==row["common"] and tree["path"]==row["project"]
+                and tree["branch"]==row["branch"] and tree["instanceId"]==row["worktree"]
+                and (tree["dev"],tree["ino"])==(row["device"],row["inode"]),
+                "原工作树、分支或目录身份变化")
+        require(evidence(place,row)=="exited" and not place.native(row["term"]),
+                "原生归属或原终端状态发生变化")
+        require(docker(place,"image","inspect","-f","{{.Id}}","--",
+                       os.environ.get("CCBOX_IMAGE") or "ccbox:latest")==rec["image"],
+                "恢复镜像与原记录不一致")
+        args = resume_args(row["agent"],rec)
+    except BaseException:
+        os.close(place.lock)
+        raise
+    key=sid+"/resume-"+uuid.uuid4().hex
+    rec["claim"]=key
+    s["version"] += 1
+    new = launch(s,row,key,place,row["agent"],args,"worker",rec["separate"],isolation,[],None,{})
+    return dict(state="pending",session=new["id"],sessionId=rec["sessionId"],role="worker",
+                detail="已放行原 ID 的续接请求，请用 lead list 核实 verified 与新会话号")
+
+
+def reconnect_checks(s, host, row):
+    from grant_dispatch import PROBE
+    conflicts(s,row)
+    rec = row["recovery"]
+    require(not rec.get("mounts") and not rec.get("delegated") and not row.get("native")
+            and not row.get("busy") and evidence(host,row)=="detached" and not host.native(row["term"]))
+    host.common = directory(Path(row["common"]))
+    host.repo = token(row["tree"].partition("::")[0])
+    wt = host.call("worktree","show","--worktree","id:"+row["tree"])["worktree"]
+    info = directory(Path(row["project"])).stat()
+    require(Host.validate(host,wt)=="manageable" and wt["id"]==row["tree"]
+            and wt["path"]==row["project"] and wt["instanceId"]==row["worktree"]
+            and wt["branch"]==row["branch"] and (info.st_dev,info.st_ino)==(row["device"],row["inode"]),
+            "重连前工作树身份有变")
+    cfg = (host.common / "config").lstat()
+    require(rec.get("gitConfigIdentity")==[cfg.st_dev,cfg.st_ino],"Git 配置保护已变化")
+    mounts = decode(docker(host,"container","inspect","-f","{{json .Mounts}}",row["cid"]).encode())
+    require(rec["mountIdentity"]==mount_identity(mounts))
+    known = {m["Destination"]: "rw" if m["RW"] else "ro" for m in mounts if m["Type"]=="bind"}
+    require(known.get(str(host.common/"config"))=="ro" and known.get(host.project)=="rw"
+            and known.get("/usr/local/bin/orca")=="ro","挂载保护不完整")
+    require(docker(host,"exec","-u","dev",row["cid"],"/usr/bin/python3","-ISB","-X","utf8",
+                   "-c",PROBE,json.dumps([{},known]))=="{}","容器挂载复核失败")
+    if rec.get("verified"):
+        probe(host,row,rec["sessionId"],"live")
+
+
+def attach(sid):
+    proc = None
+    try:
+        with locked() as s:
+            row = s["sessions"][sid]
+            rec = row["recovery"]
+            require(rec.get("attached")==os.getpid() and (row["status"]=="lost" or detached_worker(row)))
+            host = Local(row["runtime"],row["project"])
+            reconnect_checks(s,host,row)
+            if row["status"]=="active":
+                policy.depart(s,sid,"lost")
+                s["version"] += 1
+                commit(s)
+            print("仅重连原容器。按 Ctrl-] 两次脱离。原桥权限不会恢复。",flush=True)
+            proc = subprocess.Popen([shutil.which("docker"),"attach","--sig-proxy=false",
+                                     "--detach-keys","ctrl-],ctrl-]",row["cid"]],env=host.env)
+        return proc.wait()
+    finally:
+        with locked() as s:
+            row = s["sessions"][sid]
+            if row["recovery"].get("attached")==os.getpid():
+                row["recovery"].pop("attached")
+                ok = proc is not None and proc.returncode==0
+                notify(s,row,"重新连接",dict(role=row["role"],manager=None,
+                       status="连接已结束" if ok else "连接未确认"),result="ok" if ok else "failed")
+
+
+if __name__=="__main__":
+    watch(sys.argv[1])

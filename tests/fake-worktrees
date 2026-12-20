@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Fixture-only Orca CLI. Discover external Git trees inside the temporary lab."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+from worktree_lab import reparent, tree
+
+lab = Path(os.environ["LAB"])
+project = lab / "proj"
+args = sys.argv[1:]
+command = args[:2]
+with (lab / "calls.jsonl").open("a") as log:
+    print(json.dumps(args), file=log)
+
+path = lab / "state.json"
+state = json.loads(path.read_text())
+trees = state["trees"]
+fault = state.get("fault")
+root = f"test::{project}"
+local = dict(id="local", name="local")
+host_scope = dict(hostIds=["local"], omittedHostIds=[])
+leader = os.environ["ORCA_TERMINAL_HANDLE"]
+containers = lab / "containers"
+
+
+def save():
+    path.write_text(json.dumps(state))
+
+
+def discover():
+    if fault == "hide-discovery":
+        return
+    raw = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"], cwd=project)
+    added = False
+    for record in raw.decode().split("\0\0"):
+        fields = dict(f.split(" ", 1) for f in record.split("\0") if " " in f)
+        if "branch" not in fields:
+            continue
+        directory = Path(fields["worktree"])
+        if lab not in directory.parents:
+            continue
+        key = "test::" + str(directory)
+        if key not in trees:
+            trees[key] = tree(directory, fields["branch"].removeprefix("refs/heads/"))
+            trees[key]["head"] = fields["HEAD"]
+            added = True
+    if added:
+        save()
+
+
+def flag(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+def out(**result):
+    response = dict(ok=True, result=result)
+    if command != ["orchestration", "worker-start"] or "--full" in args:
+        response["_meta"] = {"runtimeId": "other" if fault == "wrong-runtime" else "r"}
+    print(json.dumps(response))
+    sys.exit(1 if command == ["orchestration", "worker-start"] and "--full" in args
+             and result["state"] != "ready" else 0)
+
+
+def find(selector):
+    return next(t for t in trees.values() if t.get("identity") and selector in
+                ("identity:" + t["identity"]["key"], "id:" + t["id"]))
+
+
+def annotate(t):
+    address = dict(environment="local", worktree="identity:" + t["identity"]["key"])
+    parent = None
+    if t["parentWorktreeId"]:
+        selector = "id:" + t["parentWorktreeId"]
+        parent = dict(state="known", environment=local, selector=selector,
+                      address=dict(environment="local", worktree=selector))
+    # Tests may supply conflicting or missing address data.
+    shown = dict({"environment": local, "address": address, "parent": parent}, **t)
+    if parent:
+        shown.setdefault("workspaceLineage", dict(
+            childWorkspaceKey="worktree:" + t["id"], childInstanceId=t["instanceId"],
+            parentWorkspaceKey="worktree:" + t["parentWorktreeId"],
+            parentInstanceId=t["lineage"]["parentWorktreeInstanceId"]))
+    return shown
+
+
+def leader_run():
+    return next((k for k, h in state["runs"].items() if h == leader), None)
+
+
+def remove_container(record):
+    containers.write_text("".join(line for line in containers.read_text().splitlines(keepends=True)
+                                  if not line.startswith(record["cid"] + " ")))
+
+
+def observed(record):
+    if fault in ("exit-identity", "exit-replaced") and record.get("release") == "released":
+        return "identity_changed"
+    return "exited" if record.get("release") == "released" else record.get("observation", "live")
+
+
+def worker_terminal(record):
+    handle = record["terminal"]
+    key = record["worktreeId"]
+    return dict(handle=handle, ptyId="pty-" + handle, incarnationId=record.get("incarnation", "original"),
+                worktreeId=key, worktreePath=trees[key]["path"], executionHostId="local",
+                connected=observed(record) == "live", orphaned=False,
+                agentIdentity=record.get("agent"), preview="private-preview")
+
+
+def terminal():
+    handle = flag("--terminal")
+    for record in state["dispatches"].values():
+        if record["terminal"] == handle and not record.get("handedOnTo"):
+            return worker_terminal(record)
+    return state.get("otherTerminals", {}).get(handle, state["terminal"])
+
+
+def effects(record, key):
+    if record.get("existing"):
+        placement = [dict(kind="worktree", action="reused", id=key),
+                     dict(kind="setup", action="not_applicable", state="not_applicable")]
+    else:
+        scope = dict(kind="local", hostId="local")
+        raw = {"foreign-scope": '{"kind":"local","hostId":"remote"}',
+               "duplicate-scope": '{"kind":"local","hostId":"other","hostId":"local"}'}
+        placement = [dict(kind="worktree", action="created_child", id=key,
+                          hostScope=raw.get(fault, json.dumps(scope) if record["terminal"] == "term_2" else scope))]
+    return [*placement, dict(kind="terminal", id=record["terminal"], role="agent",
+                            action="reused" if record.get("previous") else "created"),
+            dict(kind="dispatch_input", role="agent", id=record["terminal"], state="accepted")]
+
+
+if command == ["terminal", "show"]:
+    t = terminal()
+    if fault == "exit-replaced" and not t["connected"]:
+        t["incarnationId"] = "replacement"
+    out(terminal=t)
+if command == ["terminal", "read"]:
+    t = terminal()
+    out(terminal=dict(handle=t["handle"], status="running" if t["connected"] else "exited"))
+if command in (["terminal", "list"], ["agent", "list"]):
+    key = find(flag("--worktree"))["id"]
+    active = [worker_terminal(w) for w in state["dispatches"].values()
+              if w["worktreeId"] == key and observed(w) == "live" and not w.get("handedOnTo")]
+    if command[0] == "terminal":
+        rows = active + state.get("terminals", [])
+        out(terminals=rows, totalCount=len(rows), truncated=fault == "terminal-truncated", hostScope=host_scope)
+    agents = [dict(agent=t["agentIdentity"], state="working", kind="terminal", worktreeId=key)
+              for t in active]
+    out(agents=agents + state.get("agents", []), truncated=fault == "agent-truncated", hostScope=host_scope)
+if command == ["repo", "show"]:
+    assert flag("--repo") == "id:test"
+    out(repo=state["repo"])
+if command == ["worktree", "list"]:
+    assert flag("--repo") == "id:test"
+    discover()
+    rows = list(trees.values())
+    if fault == "duplicate":
+        rows.append(rows[-1])
+    out(worktrees=rows, totalCount=len(rows), truncated=fault == "truncated",
+        hostScope=host_scope)
+if command == ["worktree", "current"]:
+    out(worktree=annotate(trees[root]))
+if command == ["worktree", "show"]:
+    if fault == "revoke":
+        (lab / "priv-lead/lead").unlink(missing_ok=True)
+    out(worktree=annotate(find(flag("--worktree"))), botOwned=False)
+if command == ["worktree", "set"]:
+    assert flag("--worktree").startswith("identity:")
+    t = find(flag("--worktree"))
+    state["sets"] += 1
+    inject = state["sets"] == state.get("faultAt", 1)
+    if inject and fault == "set-fail":
+        save()
+        sys.exit(1)
+    if "--display-name" in args:
+        display = flag("--display-name")
+        t["displayName"] = display or t["branch"].removeprefix("refs/heads/")
+        t["displayNameMode"] = "fixed" if display else "automatic"
+    if "--comment" in args:
+        t["comment"] = flag("--comment")
+    if "--parent-worktree" in args:
+        assert flag("--parent-worktree").startswith("identity:")
+        reparent(state, t, find(flag("--parent-worktree")))
+    if "--no-parent" in args:
+        reparent(state, t, None)
+    save()
+    if inject and fault == "set-lost":
+        sys.exit(1)
+    out(worktree=t)
+if command == ["orchestration", "worker-start"]:
+    assert not {"--repo", "--base-branch", "--parent-worktree", "--group"}.intersection(args)
+    target = flag("--worktree")
+    if target == "new-child":
+        name = flag("--name")
+        assert flag("--setup") == "skip" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name)
+        subprocess.run(["git", "worktree", "add", "-q", "-b", name, str(lab / name), "main"],
+                       cwd=project, check=True)
+        t = tree(lab / name, name)
+        t["head"] = trees[root]["head"]
+        trees[t["id"]] = t
+        reparent(state, t, trees[root])
+        t["lineage"]["origin"] = "orchestration"
+    else:
+        assert not {"--setup", "--name", "--terminal", "--on"}.intersection(args)
+        if target == "current":
+            t = trees[root]
+        else:
+            assert target.startswith("identity:") and flag("--environment") == "local"
+            assert "--json" in args and "--full" in args
+            t = find(target)
+    if fault == "pause-start":
+        (lab / "starting").touch()
+        for _ in range(500):
+            if (lab / "continue").exists():
+                break
+            time.sleep(.02)
+    num = len(state["dispatches"]) + 1
+    dispatch, handle = f"ctx_{num}", f"term_{num}"
+    run = flag("--run", leader_run()) or "run_new"
+    state["runs"].setdefault(run, leader)
+    task = flag("--task", f"task_{num}")
+    record = dict(worktreeId=t["id"], runId=run, terminal=handle, taskId=task, agent=flag("--agent"),
+                  existing=target != "new-child", state="ready", cid=f"{num:064x}", retry=flag("--retry-of"),
+                  release="retained" if "--keep-open" in args else "not_requested")
+    if "--spec-file" in args:
+        spec = Path(flag("--spec-file"))
+        assert spec.resolve(strict=True).parent.parent == lab and spec.name == "f.1"
+        record["spec"] = spec.read_text()
+    if record["existing"]:
+        record["startOptions"] = dict(agent=record["agent"], terminal=None, worktree=target,
+                                      resolvedWorktreeId=t["id"], setup="not_applicable",
+                                      setupSource="existing_worktree")
+        if fault == "starting":
+            record["state"] = "starting"
+    state["dispatches"][dispatch] = record
+    if record["existing"]:
+        agent = {"claude": "", "antigravity": "agy"}.get(record["agent"], record["agent"])
+        with containers.open("a") as stream:
+            location = str(lab) if fault == "container-project" else t["path"]
+            print(f'{record["cid"]} {handle} exits\t{location}\t{agent}', file=stream)
+    save()
+    if fault == "lost-start":
+        sys.exit(1)
+    workspace = root if fault == "bad-receipt" else t["id"]
+    receipt = dict(dispatchId=dispatch, state=record["state"], runId=run, taskId=task)
+    if "--full" in args:
+        out(**receipt, effects=effects(record, workspace))
+    out(**receipt, workspace=workspace, terminal=handle)
+if command == ["orchestration", "worker-show"]:
+    dispatch = flag("--dispatch")
+    record = state["dispatches"][dispatch]
+    scope = dict(kind="local", hostId="local")
+    t = worker_terminal(record)
+    released = record.get("release") == "released"
+    options = dict(record.get("startOptions", {}))
+    if fault in ("starting", "null-scope", "null-scope-mismatch"):
+        scope = None
+        if fault == "null-scope-mismatch":
+            options["resolvedWorktreeId"] = root
+    elif fault == "remote-dispatch":
+        scope = dict(kind="local", hostId="remote")
+    incarnation = t["ptyId"] + ":" + t["incarnationId"]
+    out(dispatch=dict(id=dispatch, runId=record["runId"], taskId=record.get("taskId", "task_" + dispatch[4:]),
+                      hostScope=scope, followUpOf=record.get("previous"), retryOfDispatchId=record.get("retry"),
+                      processIncarnation=incarnation, assigneeHandle=t["handle"]),
+        worker=dict(dispatchId=dispatch, worktreeId=record["worktreeId"], state=record.get("state", "ready"),
+                    effects=effects(record, record["worktreeId"]), agentTerminalHandle=t["handle"],
+                    startOptions=options, runtimeEpoch="r"),
+        terminal=t, observation=dict(status=observed(record), exactWorker=True),
+        terminalResource=dict(id=record.get("resource", "wtr_" + dispatch), endpointId="r", terminalHandle=t["handle"],
+                              endpointIncarnation=incarnation,
+                              ownerDispatchId=record.get("owner", dispatch),
+                              originDispatchId=record.get("origin", dispatch),
+                              priorOwnerDispatchIds=record.get("prior", []), worktreeId=t["worktreeId"],
+                              releaseState=record.get("release", "retained"),
+                              retainedReason="user_requested" if record.get("release") == "retained" else None,
+                              ownershipState="released" if released else "owned"), handedOnTo=record.get("handedOnTo"))
+if command == ["orchestration", "worker-keep-open"]:
+    dispatch = flag("--dispatch")
+    record = state["dispatches"][dispatch]
+    assert observed(record) == "live"
+    record["release"] = "retained"
+    save()
+    out(dispatchId=dispatch, state="retained", reason="user_requested", processAction="none")
+if command == ["orchestration", "worker-stop"]:
+    dispatch = flag("--dispatch")
+    record = state["dispatches"][dispatch]
+    assert record["state"] in ("ready", "active")
+    record["state"] = "stopped"
+    if record["release"] == "not_requested" or fault in ("stop-exit", "stop-revoke"):
+        record["observation"] = "exited" if fault == "stop-revoke" else "missing"
+        remove_container(record)
+    if fault == "stop-revoke":
+        (lab / "priv-lead/lead").unlink()
+    if fault == "stop-replace":
+        record["incarnation"] = "someone-else"
+    save()
+    out(dispatchId=dispatch, processAction="closed_agent_terminal")
+if command == ["orchestration", "worker-release"]:
+    dispatch = flag("--dispatch")
+    record = state["dispatches"][dispatch]
+    assert record["state"] in ("succeeded", "failed", "stopped")
+    record["release"] = "released"
+    remove_container(record)
+    save()
+    out(dispatchId=dispatch, state="released", processAction="closed_agent_terminal")
+if command == ["orchestration", "run-current"]:
+    run = leader_run()
+    out(run=dict(id=run, coordinator_handle=leader) if run else None)
+if command == ["orchestration", "task-list"]:
+    run = flag("--run")
+    tasks = [dict(id=w["taskId"], run_id=run) for w in state["dispatches"].values() if w["runId"] == run]
+    out(runId=run, legacyReadOnly=False, tasks=tasks, count=len(tasks))
+if command == ["orchestration", "run-show"]:
+    run = flag("--id")
+    owner = "term_other" if fault == "foreign-owner" else state["runs"][run]
+    out(run=dict(id=run, coordinator_handle=owner))
+if command == ["orchestration", "send"]:
+    if flag("--to"):
+        assert flag("--to").startswith("dispatch:")
+        if fault == "handoff":
+            dispatch = flag("--to").removeprefix("dispatch:")
+            row = state["dispatches"][dispatch]
+            assert row["state"] == "succeeded" and row["release"] == "retained"
+            row.update(resource="wtr_" + dispatch, prior=[dispatch], origin=dispatch)
+            state["dispatches"]["ctx_2"] = dict(row, taskId="task_2", state="ready", previous=dispatch)
+            row.update(handedOnTo="ctx_2", owner="ctx_2")
+            save()
+            out(accepted=True, followUp=dict(dispatchId="ctx_2", taskId="task_2", runId=row["runId"]))
+        out(accepted=True)
+    assert "--to" not in args and "--from" not in args
+    worker = next(d for d in state["dispatches"].values()
+                  if d["terminal"] == os.environ["ORCA_TERMINAL_HANDLE"] and not d.get("handedOnTo"))
+    if worker.get("existing"):
+        assert flag("--type") == "worker_done" and flag("--subject") and flag("--body")
+        assert flag("--task-id") == worker["taskId"] and state["dispatches"][flag("--dispatch-id")] is worker
+    state["reports"].append(state["runs"][worker["runId"]])
+    worker["state"] = flag("--outcome", "succeeded")
+    save()
+    out(accepted=True)
+sys.exit("unexpected fixture command")
