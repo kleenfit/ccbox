@@ -8,6 +8,7 @@ import time
 
 sys.path.append(str(Path(__file__).resolve().parent))
 import org_policy as policy
+import org_recovery as recovery
 from org_state import (ROOT, DEFAULTS, SESSION, Local, badge, change, commit, current, join,
                        leave, locked, public, stale, validate_defaults, verify)
 from worktree_dispatch import LABELS, docker, own_run
@@ -45,9 +46,13 @@ def ui():
 
     def defaults(data, version):
         access(lambda s: preferences(s, data), version)
-        return "已保存，仅影响之后的手动启动"
+        return "已保存。职级仅用于之后的手动启动，Codex 后台设置用于新启动及恢复"
 
-    return lead_ui.run(lambda: access(view), appoint, defaults)
+    def recover(sid, version):
+        return access(lambda s: recovery.recover(s,sid),version)["detail"]
+
+    return lead_ui.run(lambda: access(view), appoint, defaults,
+                       recovery=lambda: access(recovery.inventory), recover=recover)
 
 
 def close(s, actor, target):
@@ -93,6 +98,13 @@ def resolve(s, key):
     result = host.call("terminal","read","--terminal",term,"--limit","1")["terminal"]
     require(result["handle"] == term and result["status"] == "exited", "原终端未确认退出")
     if op:
+        rec = r.get("recovery",{})
+        if rec.get("claim")==key and not rec.get("resumedBy"):
+            require(op["state"]=="pending" and not op.get("session")
+                    and t["connected"] is False and t["writable"] is False,
+                    "续接已经放行或状态不明，不能重新启动")
+            recovery.match_runtime(host,r)
+            rec.pop("claim")
         op.update(state="retired", checked=time.time())
     else:
         policy.depart(s, key, "closed")
@@ -141,6 +153,12 @@ def operate(s, actor, args):
     if cmd == "audit" and not a:
         return policy.audit(s, actor)[-100:]
     if actor is None:
+        if cmd == "recovery" and a in ([],["--all"]):
+            return recovery.inventory(s,bool(a))
+        if cmd == "recover" and (len(a)==1 or (len(a)==3 and a[1]=="--codex-isolation")):
+            return recovery.recover(s,a[0],a[2] if len(a)==3 else None)
+        if cmd == "handoff" and len(a)==2:
+            return recovery.handoff(s,a[0],a[1])
         if cmd == "legacy" and len(a) == 2:
             sid = read(Path(a[0]) / SESSION, 64).decode()
             row = s["sessions"][sid]
@@ -158,11 +176,11 @@ def operate(s, actor, args):
         if cmd == "defaults":
             if not a:
                 return s["defaults"]
-            require(len(a)==2 and a[0] in DEFAULTS)
+            require(len(a)==2 and a[0] in (*DEFAULTS,"codex-isolation"))
             data = s["defaults"].copy()
-            if a[0]=="unified":
+            if a[0] in ("unified","codex-isolation","codexIsolation"):
                 require(a[1] in ("on","off"))
-                data["unified"] = a[1]=="on"
+                data["unified" if a[0]=="unified" else "codexIsolation"] = a[1]=="on"
             else:
                 data[a[0]] = a[1]
             return preferences(s, data)
@@ -299,6 +317,15 @@ def full(priv, args):
 
 
 def main(mode, *args):
+    if mode=="observe":
+        from org_recovery import observe
+        with locked() as s:
+            r = current(s, args[0])
+        return observe(r)
+    if mode=="isolation":
+        from org_state import isolation
+        print("on" if isolation() else "off")
+        return
     if mode=="join":
         return join(*args)
     if mode=="leave":
@@ -336,7 +363,10 @@ def main(mode, *args):
 if __name__ == "__main__":
     os.umask(0o077)
     try:
-        sys.exit(main(*sys.argv[1:]))
+        try:
+            sys.exit(main(*sys.argv[1:]))
+        except recovery.Attach as exc:
+            sys.exit(recovery.attach(exc.args[0]))
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
             Refused, RuntimeError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc,(Refused,ValueError)) else "无法核实宿主、会话或操作结果"

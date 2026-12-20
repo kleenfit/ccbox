@@ -268,6 +268,9 @@ def depart(state, target, status, actor=None):
         _apply(state, actor, child, child["role"], None, pending)
     _invalidate(state, actor, target)
     before = _snapshot(row)
+    if row["status"] == "active" and "recovery" in row:
+        row["recovery"].update(previousManager=row.get("manager"), previousRole=row["role"],
+                               endedAt=time.time(), handoff=bool(row.get("pending")))
     row.update(status=status, manager=None, epoch=_id(), pending=None)
     row.pop("pendingBy", None)
     _record_role(state, actor, "已关闭" if status == "closed" else "失联", row, before)

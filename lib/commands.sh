@@ -61,7 +61,18 @@ cmd_interactive() {
   ensure_ready
   base_args "$mode"
   tty_flag
+  if [ "$mode" = run ] && [ "$AGENT" = codex ] && [ "$TTY" = -it ]; then
+    if [ -z "$CODEX_ISOLATION" ]; then
+      CODEX_ISOLATION="$(/usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/org_cli.py" isolation)" ||
+        die "读取 Codex 后台设置失败，未启动"
+    fi
+    ARGS+=(-e "CCBOX_CODEX_ISOLATION=$CODEX_ISOLATION")
+  fi
   session_prepare "$mode"
+  # A missing bridge, a disabled integration or an early return must not
+  # let an independent launch run outside its one-use authorization gate.
+  [ -z "${CCBOX_TEAM_BOOT:-}" ] || [ "${#launch_prefix[@]}" -gt 0 ] ||
+    die "独立启动或续接缺少宿主放行程序"
   local run_args=(run --rm "$TTY" --detach-keys "$DETACH_KEYS" "${ARGS[@]}" "${MOUNTS[@]}"
                   -w "$PROJ" "$IMAGE" "${launch_prefix[@]}" "$binary" "${PASS[@]}")
   if [ -n "$FRONT" ]; then

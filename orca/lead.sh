@@ -63,7 +63,7 @@ cmd_lead() {
     return
   fi
   case "${PASS[0]:-}" in
-    list|appoint|link|unlink|audit|defaults|close|profile|requests|resolve)
+    list|appoint|link|unlink|audit|defaults|close|profile|requests|resolve|recovery|recover|handoff)
       owner_team "${PASS[@]}"
       return ;;
   esac

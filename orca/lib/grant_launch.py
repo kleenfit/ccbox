@@ -9,7 +9,7 @@ import sys
 import uuid
 
 sys.path.append(str(Path(__file__).resolve().parent))
-from worktree_host import Refused, decode, directory, require, save
+from worktree_host import Refused, decode, directory, read, require, save
 from grant_paths import merge, snapshot
 
 
@@ -63,16 +63,26 @@ def main(priv, project, common, term, agent, mode, shim, binary, count, *args):
     mounts = args[1::2]
     launch = dict(project=project, terminal=term, agent=agent, mode=mode, common=common,
                   shims={dest: shim for dest in ("/usr/local/bin/orca", binary)})
+    if os.environ.get("CCBOX_CAPTURE_LAUNCH") == "1":
+        from org_recovery import metadata
+        volume, separate, isolation, n, *values = sys.stdin.buffer.read().decode().split("\0")[:-1]
+        launch["recovery"] = metadata(agent, volume, bool(separate), isolation, explicit,
+                                      values[:int(n)], values[int(n):])
     ticket = os.environ.get("CCBOX_TEAM_BOOT")
     result = None
     if ticket:
         from org_spawn import ticket_mounts
         key, mounts = ticket_mounts(Path(ticket), launch, mounts, explicit, priv)
+        if "recovery" in launch:
+            ticket_data = decode(read(Path(ticket)))
+            launch["recovery"]["delegated"] = ticket_data.get("requested", [])
     elif mode == "run":
         result = offer(common, dict(launch, mounts=mounts, readonly=explicit))
     if result is not None:
         require(isinstance(result, dict) and result, "委派回执无效")
         require("error" not in result, "本次派发无法确认目录授权")
+        if "recovery" in launch:
+            launch["recovery"]["delegated"] = [[m,p] for p,m in result["plan"]["paths"].items()]
         key = result["request"]
         require(str(uuid.UUID(key)) == key)
         mounts = merge(result["plan"], project, mounts, explicit)

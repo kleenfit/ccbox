@@ -74,4 +74,59 @@ if [ "${CCBOX_AGENT:-claude}" = cursor ]; then
   python3 -I /opt/ccbox/cursor/trust.py "$cu" || true
 fi
 
+# 在最终的容器客户端上判断能力。宿主的 codex 可能是另一个版本或 Orca 的 shell 函数。
+# 这里只处理本地 TUI，不改配置卷、审批策略或服务状态。
+codex_tui() {
+  local mode="${CCBOX_CODEX_ISOLATION:-on}" explicit="" first="" help
+  local argv=(codex)
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --) argv+=("$@"); break ;;  # 之后即使是 --no-daemon 也只是正文
+      --help|-h|--version|-V|--no-daemon=*) return 0 ;;
+      --no-daemon)
+        if [ -n "$explicit" ]; then shift; continue; fi
+        explicit=1 ;;
+      --remote|--remote=*|--remote-auth-token-env|--remote-auth-token-env=*|--cloud)
+        mode=off ;;
+      -c|--config|-m|--model|-i|--image|-p|--profile|-s|--sandbox|-a|--ask-for-approval|\
+      -C|--cd|--add-dir|--enable|--disable|--local-provider|--env)
+        # 值可以恰好等于子命令名，必须成对保留。
+        [ "$#" -ge 2 ] || return 0
+        argv+=("$1" "$2"); shift 2; continue ;;
+      -*) ;;
+      *)
+        if [ -z "$first" ]; then
+          first="$1"
+          case "$first" in
+            agents) mode=off ;;  # 用户显式选择嵌入式服务时仍保留该选项
+            exec|e|review|login|logout|mcp|mcp-server|plugin|app|app-server|remote-control|\
+            completion|update|doctor|sandbox|debug|queue|archive|delete|migrate-rollouts|\
+            migrate-nfs-db|unarchive|exec-server|features|help|apply|a|cloud) return 0 ;;
+          esac
+        fi ;;
+    esac
+    argv+=("$1"); shift
+  done
+  if [ "$mode" = off ]; then exec "${argv[@]}"; fi
+  if ! help="$(LC_ALL=C codex --help </dev/null 2>/dev/null)" ||
+     ! grep -Eq '^[[:blank:]]*--no-daemon([[:blank:]]|$)' <<< "$help"; then
+    if [ -n "$explicit" ]; then
+      echo "ccbox: 无法确认此版 Codex 支持 --no-daemon，未启动请求独立运行的会话" >&2
+      exit 64
+    fi
+    echo "ccbox: 无法确认此版 Codex 支持 --no-daemon，沿用客户端默认行为，后台隔离未确认" >&2
+    return 0
+  fi
+  # 新版新增的子命令由原生客户端处理。只给普通交互、resume 和 fork 补齐参数。
+  if [ -z "$explicit" ] && [ "$first" != resume ] && [ "$first" != fork ] &&
+     [[ "$first" =~ ^[a-zA-Z0-9_-]+$ ]] && grep -Eq "^  ${first}[[:blank:]]" <<< "$help"; then
+    return 0
+  fi
+  if [ -n "$explicit" ]; then exec "${argv[@]}"; fi
+  exec codex --no-daemon "${argv[@]:1}"
+}
+
+if [ "${CCBOX_AGENT:-claude}" = codex ] && [ "${1:-}" = codex ] && [ -t 0 ] && [ -t 1 ]; then
+  codex_tui "${@:2}"
+fi
 exec "$@"

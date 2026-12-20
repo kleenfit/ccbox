@@ -48,6 +48,9 @@
 
 ## ccbox 职级和独立任务
 
+- 异常退出后先让 Owner 在宿主用 `ccbox lead recovery` 核实原容器与会话。不要在其他终端启动最近一次对话或重派未确认的任务。收到续接或交接通知后重新核对身份、任务和挂载，旧对话里的任命不再授予权限。
+- 独立派工 `orca team start --agent codex` 可以按本次需要加 `--codex-isolation on` 或 `off`，省略时采用宿主设置。不要把这个选项传给原生 `worker-start` 或其他客户端。
+
 - 有 Orca 桥时用 `orca team me` 核对职级、当前主管和任务，用 `orca team inbox` 查收通知。未注册的旧会话继续用原来的流程。不要根据名字、目录、侧栏、最初的创建者、原生 Coordinator 或旧消息推断权限。
 - 有原生 Task 和 Dispatch 时，继续用原生任务说明、`worker_done` 及原派发的释放流程。待交接时保留会话和成果，等 Owner 核实。不要重复派发或自行关闭。
 - 若 `team me` 中有独立 job，用 `orca team progress "进展"` 和 `orca team complete "交付与验证结果"`。独立任务的信件用 `orca team send 会话ID "正文" 请求号`，回复用 `orca team reply 会话ID 原信ID "正文"`。通信权限只允许交流。撤权后停止，不能改走其他通道。

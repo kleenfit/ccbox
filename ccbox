@@ -16,9 +16,13 @@
 #   ps           列出 ccbox 的容器
 #   lead         （Orca）任命或撤销领导，见下面 Orca 一节
 #   manual       （Orca）Owner 手动新开会话，采用 lead 页面保存的默认职级
+#   lead recovery / lead recover <会话号>  查看中断情况，或仅处理指定的一人
+#   lead handoff <旧编号> <新编号>  核实并登记新会话交接，不转移权限
+#   lead defaults codex-isolation on|off  交互式 Codex 默认独立后台（初始开）
 #   uninstall    卸载
 #
 # 选项（放在子命令前后都行）
+#   --codex-isolation on|off  仅本次交互式 Codex 覆盖默认独立后台设置
 #   -r 目录      再只读挂载一个目录（可重复）
 #   -w 目录      再可写挂载一个目录（可重复）
 #   --strict     网络只放行 Anthropic，处理不可信内容时用
@@ -93,6 +97,7 @@ load_module lib/commands.sh
 # ---- 解析参数
 SUB=""
 MANUAL=""
+CODEX_ISOLATION=""
 NET="web"
 ISOLATED=""
 LEAD=""
@@ -102,6 +107,10 @@ PASS=()
 while [ $# -gt 0 ]; do
   if [ "$SUB" = lead ] && [ "$1" != --lead ]; then PASS+=("$@"); break; fi
   case "$1" in
+    --codex-isolation)
+      [ -z "$CODEX_ISOLATION" ] && [ "$#" -gt 1 ] || die "只接受一次 --codex-isolation on|off"
+      case "$2" in on|off) CODEX_ISOLATION="$2" ;; *) die "需要 --codex-isolation on|off" ;; esac
+      shift 2 ;;
     manual)
       if [ -z "$SUB" ] && [ "${#PASS[@]}" -eq 0 ]; then MANUAL=manual; else PASS+=("$1"); fi
       shift ;;
@@ -124,6 +133,23 @@ while [ $# -gt 0 ]; do
 done
 
 set_agent
+if [ -n "$CODEX_ISOLATION" ] && { [ "$AGENT" != codex ] || [ -n "$SUB" ]; }; then
+  die "--codex-isolation 仅用于交互式 Codex"
+fi
+if [ -z "$SUB" ] && [ "$AGENT" = claude ]; then
+  # Orca can drop the launcher prefix on restore. Claude -c means --continue,
+  # so reject Codex-specific syntax before even looking up Claude's volume.
+  previous=""
+  for arg in "${PASS[@]}"; do
+    if [ "$previous" = -c ] && [[ "$arg" =~ ^[A-Za-z_][A-Za-z0-9_.-]*= ]] ||
+       [ "$arg" = --no-daemon ] ||
+       { [ "$previous" = resume ] && [[ "$arg" =~ ^[[:xdigit:]-]{32,36}$ ]]; }; then
+      die "恢复来源不明，拒绝交给 Claude。先核实宿主或容器及会话 ID。容器 Codex 用 ccbox --agent codex -- resume ID，宿主 Codex 请在原宿主恢复"
+    fi
+    [ "$arg" != -- ] || break
+    previous="$arg"
+  done
+fi
 if [ -n "$MANUAL" ]; then
   [ -z "$SUB$LEAD" ] && [ "${#PASS[@]}" -eq 0 ] && [ -t 0 ] && [ -t 1 ] &&
     [ -n "${ORCA_TERMINAL_HANDLE:-}" ] && [ "$NET" != strict ] && [ -z "${CCBOX_TEAM_BOOT:-}" ] ||

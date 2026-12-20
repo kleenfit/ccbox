@@ -226,6 +226,9 @@ if [ -f "$PRIV/mounts.json" ] && [ -n "$SESSION_RUNTIME" ] && [ -n "$SESSION_TRE
     log "未建立职级身份，仅保留普通 Worker 原生汇报"
     TEAM=""
   fi
+  if [ -n "$TEAM" ] && [ "$SESSION_MODE" = run ]; then
+    team_tool observe "$PRIV" || log "未登记异常退出观察，禁止自动推断退出原因"
+  fi
 fi
 
 # 一直等容器里发来的请求。每隔一阵没有请求就看一眼容器还在不在：从 Orca 启动时 ccbox 已经

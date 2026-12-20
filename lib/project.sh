@@ -56,6 +56,7 @@ contains_ccbox() {
 
 MOUNTS=()
 EXPLICIT_RO=()
+EXPLICIT_RW=()
 WRITABLE_TARGETS=()
 MOUNT_TARGETS=""   # 已经挂过的目标路径，一行一个；同一个目标只挂第一次
 NL='
@@ -111,6 +112,6 @@ project_mounts() {
   local p
   add_mount "$PROJ" rw
   for p in "${RO[@]}"; do add_mount "$p" ro; done
-  for p in "${RW[@]}"; do add_mount "$p" rw; done
+  for p in "${RW[@]}"; do add_mount "$p" rw; EXPLICIT_RW+=("$(abspath "$p")"); done
   git_mounts   # 放在 -r/-w 后面：同一个目录你已经指定了怎么挂，就按你的来
 }

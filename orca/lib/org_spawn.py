@@ -20,7 +20,8 @@ from worktree_dispatch import (LABELS, docker, idle, containers, registry, overl
 
 def parse(args):
     opts, grants = {}, []
-    keys = ("--request", "--agent", "--worktree", "--role", "--spec", "--model", "--effort")
+    keys = ("--request", "--agent", "--worktree", "--role", "--spec", "--model", "--effort",
+            "--codex-isolation")
     access = {"-w": "rw", "--rw": "rw", "-r": "ro", "--ro": "ro"}
     require(len(args) % 2 == 0)
     for key, value in zip(args[::2], args[1::2]):
@@ -34,6 +35,9 @@ def parse(args):
             "请指定支持的客户端和下级职级")
     allowed = os.environ.get("CCBOX_ORCA_LEAD_AGENTS", ",".join(LABELS))
     require(opts["--agent"] in allowed.split(","), "宿主未开放该客户端的派工")
+    if "--codex-isolation" in opts:
+        require(opts["--agent"] == "codex" and opts["--codex-isolation"] in ("on", "off"),
+                "只有 Codex 接受 --codex-isolation on|off")
     require(0 < len(opts.get("--spec", "").strip().encode()) <= 4096, "需要任务说明，最长 4096 字节")
     require(re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", opts.get("--request", "")), "需要唯一 --request 编号")
     value = opts.get("--worktree", "")
@@ -68,20 +72,22 @@ class Placement(Local):
     ancestry = Host.ancestry
     resolve = Host.resolve
 
-    def __init__(self, actor, value):
+    def __init__(self, actor, value, *, resuming=False):
         super().__init__(actor["runtime"], actor["project"])
         v = value if value.startswith(("identity:", "id:")) else "id:" + value
         row = self.call("worktree", "show", "--worktree", v)["worktree"]
         self.tree, self.repo = row["id"], token(row["repoId"])
         repo = self.call("repo", "show", "--repo", "id:" + self.repo)["repo"]
-        require(actor["role"] == "od" or str(Path(repo["path"]) / ".git") == actor["common"],
+        require((not resuming and actor["role"] == "od")
+                or str(Path(repo["path"]) / ".git") == actor["common"],
                 "只有 OD 可跨项目启动")
         self.common = directory(Path(repo["path"]) / ".git")
         self.key = hashlib.sha256(str(self.common).encode()).hexdigest()
         self.priv = Path(actor["priv"])
         Host.lock_repo(self)
         self.refresh()
-        require(self.resolve(value) == self.tree and self.tree != actor["tree"],
+        require(self.resolve(value) == self.tree and (self.tree == actor["tree"] if resuming
+                                                     else self.tree != actor["tree"]),
                 "请在空闲的另一棵树启动独立会话")
         self.target = checkout_identity(self, self.tree)
         self.original_head = self.rows[self.tree]["head"]
@@ -128,6 +134,8 @@ def boot(path):
     env = ticket["env"]
     env.update(ORCA_TERMINAL_HANDLE=ticket["term"], CCBOX_TEAM_BOOT=str(path))
     args = [str(ROOT / "ccbox"), "--agent", ticket["agent"]]
+    if ticket.get("codexIsolation"):
+        args.extend(["--codex-isolation", ticket["codexIsolation"]])
     if ticket["isolated"]:
         args.append("--isolated")
     os.execve(args[0], [*args, "--", *ticket["args"]], env)
@@ -155,6 +163,17 @@ def start(s, actor, args):
     tree = place.target
     require(not any(t["state"] == "pending" and t["tree"] == tree["instanceId"]
                     for t in s["starts"].values()), "原启动未确认，请先由宿主核验")
+    return launch(s, row, key, place, agent, argv(opts, s["profiles"].get(agent, [])),
+                  role, bool(os.environ.get("CCBOX_TEAM_ISOLATED")), opts.get("--codex-isolation"),
+                  requests, grant, checks, (host, leader, physical))
+
+
+def launch(s, row, key, place, agent, args, role, separate, isolation, requests, grant, checks,
+           delegation=None):
+    # Both flows use the same private ticket and actual Docker gate. Only
+    # a current verified delegator may confer grants or management rights.
+    tree = place.target
+    actor = row["id"]
     uid = str(uuid.uuid4())
     path = store() / (uid + ".json")
     claim = path.with_suffix(".claim")
@@ -175,10 +194,15 @@ def start(s, actor, args):
         names = ("HOME","PATH","TMPDIR","USER","LOGNAME","SHELL","TERM","LANG","DOCKER_HOST",
                  "DOCKER_CONTEXT","DOCKER_CONFIG","ORCA_USER_DATA_PATH","ORCA_SERVE_RUNTIME",
                  "CCBOX_MEMORY","CCBOX_CPUS","CCBOX_PIDS","CCBOX_IMAGE","CCBOX_CLAUDE_TRUST")
+        if delegation:
+            host, leader, physical = delegation
+        else:
+            host = place
         env = {k:host.env[k] for k in names if k in host.env}
-        save(path, dict(id=uid, agent=agent, args=argv(opts, s["profiles"].get(agent, [])),
+        save(path, dict(id=uid, agent=agent, args=args, requested=requests,
+                        codexIsolation=isolation,
                         term=handle, root=str(ROOT), tree=tree, common=str(place.common),
-                        isolated=bool(os.environ.get("CCBOX_TEAM_ISOLATED")), env=env,
+                        isolated=separate, env=env,
                         plan=grant, expires=time.time()+24))
         for _ in range(180):
             if claim.exists() and claim.stat().st_size:
@@ -199,10 +223,14 @@ def start(s, actor, args):
         if grant:
             require(plan(leader["snapshot"], requests) == grant)
         actual = inspect(place, new["cid"], launch_data(priv), checks, uid)
-        require(actual == physical == inspect(host, row["cid"], leader, checks))
-        verify(row, True)
-        new.update(role=role, job=dict(id=uid, state="working", spec=opts["--spec"]))
-        record(s, new, actor)
+        if delegation:
+            require(actual == physical == inspect(host, row["cid"], leader, checks))
+            verify(row, True)
+            new.update(role=role, job=dict(id=uid, state="working"))
+            record(s, new, actor)
+        else:
+            from org_recovery import authorize_resume
+            authorize_resume(s, place, row, new)
         operation.update(session=new["id"], cid=new["cid"], state="authorized")
         commit(s)
         docker(place, "exec","-u","dev",new["cid"],"/usr/bin/python3","-ISB","-c",

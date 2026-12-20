@@ -16,7 +16,7 @@ from worktree_dispatch import INSPECT, LABELS, docker
 
 ROOT = Path(__file__).resolve().parents[2]
 LIMIT = 32 * 1024 * 1024
-DEFAULTS = dict(unified=True, all="worker", **{k: "worker" for k in LABELS})
+DEFAULTS = dict(unified=True, codexIsolation=True, all="worker", **{k: "worker" for k in LABELS})
 SESSION = "team-id"
 
 
@@ -71,6 +71,7 @@ def locked():
         path = root / "registry.json"
         s = decode(read(path, LIMIT)) if os.path.lexists(path) else initial()
         require(s["schema"] == 1)
+        s["defaults"].setdefault("codexIsolation", True)
         yield s
     finally:
         os.close(fd)
@@ -107,8 +108,20 @@ def badge(row):
 
 def validate_defaults(data):
     require(isinstance(data, dict) and data.keys() == DEFAULTS.keys()
-            and type(data["unified"]) is bool
-            and all(data[k] in policy.ROLES for k in data if k != "unified"), "默认权限格式错误")
+            and all(type(data[k]) is bool for k in ("unified", "codexIsolation"))
+            and all(data[k] in policy.ROLES for k in (*LABELS, "all")), "默认权限格式错误")
+
+
+def isolation():
+    # A team launcher holds the registry lock while the new PTY starts.
+    # Atomic replacement gives readers a complete old or new snapshot.
+    path = Path.home() / ".config" / "ccbox" / "team" / "registry.json"
+    if not os.path.lexists(path):
+        return True
+    require(path.parent == store())
+    value = decode(read(path, LIMIT))["defaults"].get("codexIsolation", True)
+    require(type(value) is bool, "Codex 后台设置无效")
+    return value
 
 
 def startup(defaults, agent, manual, requested, native):
@@ -196,6 +209,9 @@ def identity(priv, runtime, instance, tree):
     row.update(worktree=wt["instanceId"], branch=wt["branch"], device=info.st_dev, inode=info.st_ino)
     custody = host.native(row["term"])
     row.update(native=bool(custody), custody=custody)
+    if row["mode"] == "run" and "recovery" in launch:
+        from org_recovery import capture
+        capture(row, host, launch)
     return row
 
 
@@ -273,8 +289,12 @@ def stale(s):
 
 
 def public(row):
-    return {k: row.get(k) for k in ("id", "agent", "project", "role", "manager", "creator",
-                                   "native", "status", "pending", "branch", "worktree", "job")}
+    result = {k: row.get(k) for k in ("id", "agent", "project", "role", "manager", "creator",
+                                      "native", "status", "pending", "branch", "worktree", "job")}
+    if "recovery" in row:
+        result.update({k: row["recovery"].get(k) for k in
+                       ("sessionId", "version", "isolated", "verified", "resumedFrom")})
+    return result
 
 
 def change(s, actor, target, role, manager="auto"):

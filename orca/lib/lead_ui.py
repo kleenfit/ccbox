@@ -1,4 +1,4 @@
-"""Owner's two-page TTY. All authority and compare-and-swap checks live in the host."""
+"""Owner TTY. All authority and compare-and-swap checks live in the host."""
 from contextlib import contextmanager
 import os
 import select
@@ -73,9 +73,106 @@ def tree(rows, folded):
     return numbers, counts, visible
 
 
+class Recovery:
+    """On-demand snapshot. Never recover by position, directory or latest history."""
+    MODES = {"resume": "精确续接", "reconnect": "重连原实例", "blocked": "不可恢复"}
+
+    def __init__(self, load, recover):
+        self.load, self.recover = load, recover
+        self.selected = None
+        self.refresh(first=True)
+
+    def refresh(self, data=None, first=False):
+        self.confirming = False
+        data = self.load() if data is None else data
+        rows = Screen.index(data)
+        if not all(isinstance(sid, str) and sid for sid in rows):
+            raise ValueError("无法核实异常会话编号")
+        self.version, self.rows = data["version"], rows
+        self.stale = False
+        if first:
+            self.selected = next(iter(rows), None)
+        elif self.selected not in rows:
+            self.selected = None
+
+    def mode(self, row):
+        action = row["action"]
+        if not self.recover or action not in self.MODES or (action == "resume" and not row["sessionId"]):
+            return "blocked"
+        return action
+
+    def key(self, key):
+        # Consume the confirmation even on error, refresh, or an unrelated key.
+        confirm, self.confirming = self.confirming, False
+        sid = self.selected
+        if key in ("r", "R"):
+            self.refresh()
+            return "已刷新，请核对原会话"
+        if key == "\x1b":
+            return "已取消"
+        if key in ("up", "down") and self.rows:
+            ids = list(self.rows)
+            step = 1 if key == "down" else -1
+            i = ids.index(sid) + step if sid else (0 if step > 0 else len(ids) - 1)
+            self.selected = ids[max(0, min(i, len(ids)-1))]
+        elif sid and key in ("\r", "\n"):
+            if self.mode(self.rows[sid]) == "blocked":
+                return "不可恢复，请核对原因"
+            self.confirming = True
+        elif sid and confirm and key in ("y", "Y"):
+            fresh = self.load()
+            target = Screen.index(fresh).get(sid)
+            if fresh["version"] != self.version or target != self.rows[sid]:
+                self.refresh(fresh)
+                return "清单已变化，本次未恢复。请重新核对"
+            if self.mode(target) == "blocked":
+                return "不可恢复，请核对原因"
+            # An error might mean a missing receipt. Discard the entire stale
+            # view before invoking the host and require an explicit refresh.
+            self.selected, self.rows = None, {}
+            self.stale = True
+            return clean(self.recover(sid, self.version))
+        return ""
+
+    def draw(self, line, width, height, message):
+        ids = list(self.rows)
+        i = ids.index(self.selected) if self.selected else 0
+        capacity = max(1, height - 11)
+        start = max(0, min(i - capacity // 2, len(ids) - capacity))
+        count = "待复核" if self.stale else f"{len(ids)} 条"
+        line(f"ccbox lead  异常会话 {count}   X 返回当前员工")
+        line("  " + column("客户端", 13) + column("状态", 12) + column("模式", 12) + "目录")
+        for sid in ids[start:start + capacity]:
+            row = self.rows[sid]
+            prefix = "> " if self.selected == sid else "  "
+            line(prefix + column(CLIENTS.get(row["agent"], row["agent"]), 13) +
+                 column(row["status"], 12) + column(self.MODES[self.mode(row)], 12) +
+                 clip(clean(row["project"]), width-39, True))
+        if self.selected:
+            row = self.rows[self.selected]
+            role = ROLES.get(row["role"], "未知")
+            line("记录  " + clean(self.selected))
+            line("原会话  " + clean(row["sessionId"] or "未核实"))
+            line("目录  " + clip(clean(row["project"]), width-6, True))
+            line("原职级  " + role + "   状态  " + clean(row["status"]))
+            line("原因  " + clean(row["reason"]))
+        elif ids:
+            line("原记录已变化，请用 ↑ ↓ 重新选择")
+        else:
+            line("请按 R 复核清单，勿重复恢复" if self.stale else "没有异常会话")
+        if self.confirming:
+            mode = self.MODES[self.mode(row)]
+            line(f"仅对选中会话{mode}？ Y 确认  Esc 取消")
+        elif message:
+            line(message)
+        return ["↑↓ 选择单个会话  Enter 核对  R 刷新", "X 返回当前员工  Q 退出"]
+
+
 class Screen:
-    def __init__(self, load, change, defaults):
+    def __init__(self, load, change, defaults, *, recovery=None, recover=None):
         self.load, self.change, self.defaults = load, change, defaults
+        self.recovery, self.recover = recovery, recover
+        self.interrupted = None
         self.settings = False
         self.client = 0
         self.folded = set()
@@ -179,6 +276,18 @@ class Screen:
         self.message = ""
         if key in ("q", "Q", "\x03", "\x04"):
             return False
+        if key in ("x", "X") and self.recovery and not self.settings:
+            if self.interrupted:
+                self.interrupted = None
+                self.refresh()
+            elif self.dirty():
+                self.message = "请先按 Enter 确认或 Esc 取消"
+            else:
+                self.interrupted = Recovery(self.recovery, self.recover)
+            return True
+        if self.interrupted:
+            self.message = self.interrupted.key(key)
+            return True
         if key in ("up", "down", "left", "right"):
             self.move(key)
         elif key in ("s", "S"):
@@ -194,6 +303,12 @@ class Screen:
             self.message = "已取消"
         elif key == " " and self.settings:
             self.options["unified"] = not self.options["unified"]
+        elif key in ("i", "I") and self.settings:
+            enabled = not self.options.get("codexIsolation", True)
+            if enabled and "codexIsolation" not in self.saved:
+                self.options.pop("codexIsolation")  # unchanged legacy snapshot
+            else:
+                self.options["codexIsolation"] = enabled
         elif key in ("\r", "\n"):
             self.confirm()
         elif key in ("o", "O", "D", "\t") and (self.settings or self.selected):
@@ -226,9 +341,11 @@ class Screen:
                 text = text[:od_at] + "\033[31mO_Director\033[0m" + text[od_at+10:]
             lines.append(text)
 
-        if self.settings:
+        if self.interrupted:
+            hints = self.interrupted.draw(line, width, height, self.message)
+        elif self.settings:
             line("ccbox lead  2 / 2  默认启动权限  S 当前员工")
-            line("只影响以后的手动启动。委派默认 Worker。")
+            line("默认职级只影响手动启动。委派默认 Worker。")
             line("统一权限  " + ("开" if self.options["unified"] else "关") + "    空格切换")
             for field, title in {"all": "所有客户端", **CLIENTS}.items():
                 active = (field == "all") == self.options["unified"]
@@ -236,9 +353,15 @@ class Screen:
                 role = self.options[field]
                 line(prefix + ROLES[role] + ("" if active else "  （已保留，未启用）"),
                      len(prefix) if role == "od" else None)
+            isolation = self.options.get("codexIsolation", True)
+            line("Codex 独立后台服务  " + ("开" if isolation else "关") + "    I 切换")
+            line("只影响 Codex 新启动和恢复，现有会话不变。")
             next_role = self.options[self.field()]
         else:
-            line(f"ccbox lead  1 / 2  当前员工 {len(self.rows)} 人  S 启动权限")
+            extra = "  X 异常会话" if self.recovery else ""
+            title = "ccbox lead" if compact else "ccbox lead  1 / 2"
+            settings = "S 默认" if compact else "S 启动权限"
+            line(f"{title}  当前员工 {len(self.rows)} 人  {settings}" + extra)
             w = min(16, max((len(v) for v in self.numbers.values()), default=1) + 1)
             rw, aw, sw = (11, 12, 7) if compact else (12, 13, 10)
             line("    " + column("序号", max(4, w)) + column("职级", rw) +
@@ -276,16 +399,17 @@ class Screen:
                     line("拟改为  " + ROLES[self.proposed], 5 if self.proposed == "od" else None)
             else:
                 line("会话已变化，请用 ↑ ↓ 重新选择" if self.rows else "当前没有员工")
-        if self.message:
-            line(self.message)
-        elif self.dirty() and (next_role == "od" or self.settings and any(
-                role == "od" and role != self.saved[key] for key, role in self.options.items())):
-            line("完整 Orca 可执行宿主操作，降级无法撤销")
-        elif self.dirty():
-            line("尚未提交    Enter 确认    Esc 取消")
-        hints = [("↑↓客户端 空格统一" if self.settings else "↑↓选人 ←→层级") +
-                 " Tab职级 O/Shift+D 完整Orca",
-                 "Enter 确认  Esc 取消  R 刷新  S 切页  Q 退出"]
+        if not self.interrupted:
+            if self.message:
+                line(self.message)
+            elif self.dirty() and (next_role == "od" or self.settings and any(
+                    role == "od" and role != self.saved[key] for key, role in self.options.items())):
+                line("完整 Orca 可执行宿主操作，降级无法撤销")
+            elif self.dirty():
+                line("尚未提交    Enter 确认    Esc 取消")
+            hints = [("↑↓客户端 空格统一" if self.settings else "↑↓选人 ←→层级") +
+                     " Tab职级 O/Shift+D 完整Orca",
+                     "Enter 确认  Esc 取消  R 刷新  S 切页  Q 退出"]
         if width + 1 < MIN_WIDTH or height < MIN_HEIGHT or len(lines) + 2 > height:
             lines = [lines[0], "请放大终端后操作", "Q 退出"]
         else:
@@ -347,11 +471,11 @@ def readkey(fd):
     return data.decode("ascii", "ignore")
 
 
-def run(load, change, defaults):
+def run(load, change, defaults, *, recovery=None, recover=None):
     fd, out = sys.stdin.fileno(), sys.stdout.fileno()
     if not os.isatty(fd) or not os.isatty(out):
         raise ValueError("交互式职级管理需要终端")
-    screen = Screen(load, change, defaults)
+    screen = Screen(load, change, defaults, recovery=recovery, recover=recover)
     color = "NO_COLOR" not in os.environ and os.environ.get("TERM", "") not in ("", "dumb")
     with terminal(fd, out):
         previous = None

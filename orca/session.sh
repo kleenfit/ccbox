@@ -60,7 +60,11 @@ session_mounts() {
   for file in "$CCBOX_DIR"/orca/lib/{grant_launch,grant_paths,worktree_host}.py; do
     [ -f "$file" ] && [ ! -L "$file" ] && [ ! -L "$CCBOX_DIR/orca/lib" ] || die "无法核实挂载处理器"
   done
-  /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/grant_launch.py" \
+  # The private launch snapshot only retains structured, allowlisted fields.
+  # Send client arguments on a pipe, never in a recovery log or process title.
+  printf '%s\0' "$HOME_VOL" "$ISOLATED" "$CODEX_ISOLATION" "${#EXPLICIT_RW[@]}" \
+    "${EXPLICIT_RW[@]}" "${PASS[@]}" |
+  CCBOX_CAPTURE_LAUNCH=1 /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/grant_launch.py" \
     "$ORCA_PRIV" "$PROJ" "$GIT_COMMON" "$ORCA_TERMINAL_HANDLE" "$AGENT" "$1" "$2" "$3" \
     "${#EXPLICIT_RO[@]}" "${EXPLICIT_RO[@]}" "${MOUNTS[@]}" > "$ORCA_PRIV/binds" ||
     die "未能核实目录委派，终止启动"
