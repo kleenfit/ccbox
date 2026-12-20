@@ -1,5 +1,6 @@
 """Host-private authority. One registry per macOS user, never mounted into Docker."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import copy
 import fcntl
 import json
@@ -21,11 +22,35 @@ DEFAULTS = dict(unified=True, codexIsolation=True, all="worker", **{k: "worker" 
 SESSION = "team-id"
 
 
+_deadline = ContextVar("owner_read_deadline", default=None)
+
+
+@contextmanager
+def read_window(seconds=6):
+    """Share one wall clock budget between every read in a single Owner view."""
+    end = time.monotonic() + seconds
+    marker = _deadline.set(end)
+    try:
+        yield end
+    finally:
+        _deadline.reset(marker)
+
+
+def read_deadline():
+    return _deadline.get()
+
+
 def store():
     path = directory(Path.home())
     for part in (".config", "ccbox", "team"):
         path /= part
-        path.mkdir(mode=0o700, exist_ok=True)
+        if _deadline.get() is None:
+            path.mkdir(mode=0o700, exist_ok=True)
+        else:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return None
         info = directory(path).stat()
         require(info.st_uid == os.getuid() and not info.st_mode & (0o077 if part == "team" else 0o022),
                 "宿主组织目录权限异常")
@@ -37,6 +62,7 @@ def initial():
 
 
 def commit(s):
+    require(_deadline.get() is None, "只读查看禁止写入")
     require(len(json.dumps(s, ensure_ascii=False).encode()) <= LIMIT, "请先在宿主归档组织记录")
     save(store() / "registry.json", s)
     # Hints never grant access or contain a message. They are disposable,
@@ -59,18 +85,27 @@ def commit(s):
 @contextmanager
 def locked():
     root = store()
+    reading = _deadline.get()
+    if reading and root is None:
+        yield dict(initial(), _absent=True)
+        return
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        end = time.monotonic() + 35
+        end = min(reading, time.monotonic()+.45) if reading else time.monotonic()+35
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, (fcntl.LOCK_SH if reading else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 require(time.monotonic() < end, "管理变更进行中，请核对原操作")
                 time.sleep(.08)
         path = root / "registry.json"
-        s = decode(read(path, LIMIT)) if os.path.lexists(path) else initial()
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            s = dict(initial(), _absent=True) if reading else initial()
+        else:
+            s = decode(read(path, LIMIT))
         require(s["schema"] == 1)
         s["defaults"].setdefault("codexIsolation", True)
         yield s
@@ -150,7 +185,7 @@ class Local:
         self.env = safe_env()
         self.bin = os.environ.get("CCBOX_ORCA_BIN") or shutil.which("orca")
         require(self.bin and os.path.isabs(self.bin))
-        self.deadline = time.monotonic() + 90
+        self.deadline = _deadline.get() or time.monotonic() + 90
 
     def guard(self):
         require(time.monotonic() < self.deadline, "身份复核超时")
@@ -161,7 +196,11 @@ class Local:
         if args[:2] == ("orchestration", "worker-list") and "--run" not in args:
             unbound = copy.copy(self)
             unbound.project = str(ROOT / "orca/lib")
-            unbound.env = dict(self.env, PWD=unbound.project)
+            # Even outside a checkout the CLI can select the sole live pane.
+            # Use its identity-less marker for this read only. Still require
+            # scope.source=all and complete pagination on every page.
+            unbound.env = dict(self.env, PWD=unbound.project, ORCA_STRUCTURED_SESSION="1")
+            unbound.env.pop("ORCA_TERMINAL_HANDLE", None)
             return Host.call(unbound, *args)
         return Host.call(self, *args)
 
@@ -244,7 +283,18 @@ def identity(priv, runtime, instance, tree):
                term=token(launch["terminal"]), cid=cid, mode=launch["mode"], agent=agent,
                runtime=runtime, instance=instance, tree=tree, project=launch["project"],
                common=launch["common"], created=time.time(), root=str(ROOT))
+    if row["mode"] == "shell":
+        engine = docker(Local(runtime, row["project"]), "info", "-f", "{{.ID}}")
     host, wt = lookup(row)
+    if row["mode"] == "shell":
+        # Shell has no Agent recovery record. Capture the exact running
+        # instance between matching engine observations at registration.
+        from org_resources import container_identity
+        running, shell = container_identity(host, row)
+        require(running and engine and len(engine) <= 128
+                and docker(host, "info", "-f", "{{.ID}}") == engine,
+                "无法确认 shell 原引擎或运行实例")
+        row.update(closingEngine=engine, shellIdentity=shell)
     info = Path(row["project"]).stat()
     row.update(worktree=wt["instanceId"], branch=wt["branch"], device=info.st_dev, inode=info.st_ino)
     custody = host.native(row["term"])
@@ -321,6 +371,21 @@ def current(s, priv):
             and r["term"] == os.environ.get("ORCA_TERMINAL_HANDLE") and marked(r),
             "当前会话身份不符")
     return r
+
+
+def bridge_gone(row):
+    """For explicit loss or release observations. A reused PID is inconclusive."""
+    pid = row["pid"]
+    require(type(pid) is int and pid > 1)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        try:
+            Path(row["priv"]).lstat()
+        except FileNotFoundError:
+            return True
+        return marked(row)
+    return False
 
 
 def stale(s):
@@ -405,6 +470,7 @@ def eligible(s,row):
 
 def change(s, actor, target, role, manager="auto"):
     before = {k: policy._snapshot(r) for k, r in s["sessions"].items()}
+    terms = {k: r.get("managerEpoch") for k, r in s["sessions"].items()}
     employee = s["sessions"][target]
     fixed = None
     if (employee["native"] and employee.get("managerEpoch") and employee["role"]=="worker"
@@ -415,7 +481,7 @@ def change(s, actor, target, role, manager="auto"):
         manager = employee["manager"]
     row = policy.change(s, actor, target, role, manager=manager, fixed=fixed)
     changes = [r for k, r in s["sessions"].items()
-               if before[k] != policy._snapshot(r)]
+               if before[k] != policy._snapshot(r) or terms[k] != r.get("managerEpoch")]
     for r in changes:
         require(not r.get("busy") and not r.get("stopPlan") and not r.get("continuing"),
                 "此会话有指令在执行，请待原回执确认")

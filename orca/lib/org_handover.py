@@ -1,6 +1,7 @@
 """Read-only Owner preflight. No messages, task descriptions or launch argv leave this module."""
 import grant_paths
 import org_mail
+import org_lineage
 import org_recovery as recovery
 import org_review
 from org_spawn import launch_data
@@ -153,7 +154,7 @@ def inspect(s, sid):
     rec = row.get("recovery", {})
     c = row.get("custody")
     reader = row.get("reader")
-    unknown = []
+    relations, unknown = org_lineage.inspect(s, sid)
     def observe(label, query):
         try:
             return query()
@@ -202,7 +203,7 @@ def inspect(s, sid):
         "中断会丢失未保存的上下文和进行中的命令。先保存交付物、核实写入者并处理未读信和未结任务。",
         "职级变动不会卸载目录。旧容器可能继续写入。缩权须确认退出，按现任授权在新容器重验挂载和只读保护。",
         "新容器不继承任命、派发、目录授权或审批豁免。对话编号来自历史观察，恢复前须复核写锁。"]
-    if c or children:
+    if c or children or relations:
         impact.append("上级原生停止可能跨 Run 波及创建链后代。由现任主管逐级核实、先下后上交付并释放，禁止用改职级替代解绑。")
     extra = {}
     if row.get("continuing"):
@@ -222,7 +223,8 @@ def inspect(s, sid):
     mode = "manual"
     reason = "先人工核对原生归属、在途动作和写入者。未确认退出不得重复启动。"
     if row["status"] == "lost" and not (
-            operations or starts or children or reviews or c or reader or row.get("native")):
+            operations or starts or children or reviews or c or reader or row.get("native")
+            or any(v["state"] in ("pending", "current", "unknown") for v in relations)):
         decision = observe("恢复条件", lambda: recovery.decide(s, row))
         if decision:
             action, status, detail = decision
@@ -234,7 +236,7 @@ def inspect(s, sid):
         mode, reason = "retain", "保留原会话。活动原生员工需换组时先由原主管结清和释放。"
     return dict(**extra, id=sid, identity=_fields(row, "role", "manager", "agent", "status", "project", "worktree",
                                          "branch", "term", "native"), operations=operations, starts=starts,
-                upstream=upstream, children=children, reader=_fields(reader or {}, "id", "generation"),
+                upstream=upstream, children=children, relations=relations, reader=_fields(reader or {}, "id", "generation"),
                 tasks=tasks, reviews=reviews, job=_fields(job, "id", "state"), mail=dict(team=team, native=native),
                 mounts=dict(recordedExtras=_extra(row), currentBusiness=mounts,
                             note="列出业务绑定及只读覆盖。rw 仅表示挂载模式，实际文件权限须另核。"),

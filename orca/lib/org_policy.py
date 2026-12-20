@@ -10,6 +10,7 @@ import uuid
 
 
 ROLES = ("worker", "leader", "director", "od")
+ORPHANED = "原上级下线，原生派发待交接"
 
 
 def _require(ok, reason="无权管理该会话"):
@@ -170,6 +171,7 @@ def _apply(state, actor, row, role, manager, pending=None):
     # OD is a switch on a Director. Keep local links and ordinary messages.
     if row.get("manager") != manager or (old != role and min(_rank(old), _rank(role)) < 2):
         _invalidate(state, actor, row["id"])
+        row.pop("reviewPromotion", None)
         row["epoch"] = _id()
     row.update(role=role, manager=manager, pending=pending)
     from org_mail import changed
@@ -181,6 +183,61 @@ def _apply(state, actor, row, role, manager, pending=None):
     if before != _snapshot(row):
         event = "待交接" if pending else ("职级变更" if old != role else "管理关系变更")
         _record_role(state, actor, event, row, before)
+
+
+def _before_epoch_change(state, row, role):
+    """Keep the original path to settlement until the exact dispatch is closed."""
+    if row["role"] in ("director", "od") and role in ("director", "od"):
+        return [], {}  # Full Orca access rotates independently of the team appointment.
+    sid, epoch = row["id"], row["epoch"]
+    reader = row.get("reader") or {}
+    carry = (row["role"] == "leader" and role in ("director", "od")
+             and not row.get("mailPending") and reader.get("epoch") == epoch)
+    pins = [p for p in state.get("reviews", ()) if p.get("manager") == sid
+            and p.get("managerEpoch") == epoch and p.get("runtime") == row.get("runtime")
+            and p.get("runId") == reader.get("id") and p.get("generation") == reader.get("generation")]
+    plan = row.get("stopPlan")
+    if plan:
+        _require(isinstance(plan, dict) and plan.get("target") and (plan.get("binding") or {}).get("dispatch"),
+                 "原回收请求身份不完整，禁止更换任期")
+        raise ValueError(f"员工 {plan['target']} 派发 {plan['binding']['dispatch']} 回收未确认，"
+                         f"请先核对原回执或由 Owner 执行 ccbox lead stop-check {sid}")
+    # _children excludes departed sessions. Their creator and original
+    # appointment are still needed for release-check or a pending review.
+    carried = []
+    for child in state["sessions"].values():
+        if not (child.get("native") and child.get("creator") == sid and child.get("managerEpoch") == epoch):
+            continue
+        c = child.get("custody") or {}
+        did = c.get("dispatch")
+        if (did and (child.get("lastCloseout") or {}).get("dispatch") == did
+                and not child.get("stopFence") and not child.get("stopPlan")):
+            continue
+        who = f"员工 {child['id']} 派发 {did or '未知'}"
+        reviews = [p for p in pins if p.get("taskId") == c.get("task") and p.get("runId") == c.get("run")]
+        for pin in reviews:
+            pending = pin.get("pending") or {}
+            if pending.get("dispatch") == did and pending.get("action") in ("approve", "return"):
+                raise ValueError(f"{who} 审核回执未确认，请先由原主管 orca team review show {c['task']}")
+        if child["status"] in ("lost", "closed"):
+            raise ValueError(f"{who} 尚未结清，请先核对审核与退出，原生已自动释放时由 Owner 执行 "
+                             f"ccbox lead release-check {child['id']}")
+        _require(carry and child["status"] == "active" and child.get("manager") == sid
+                 and not child.get("pending") and not child.get("stopFence")
+                 and did and c.get("owner") == did and c.get("run") == reader.get("id")
+                 and c.get("generation") == reader.get("generation"),
+                 f"{who} 将失去原主管，请先由 Owner 核对 ccbox lead closeout {child['id']} 并结清")
+        if any(p.get("approved") or did in p.get("returned", {})
+               or (p.get("decision") or {}).get("dispatch") == did for p in reviews):
+            raise ValueError(f"{who} 的审核决定属于原任期，请先由原主管执行 "
+                             f"orca orchestration worker-release --dispatch {did}")
+        carried.append(child)
+    for pin in pins:
+        op = pin.get("pending") or {}
+        if op.get("action") == "open" and op.get("phase") in ("prepared", "rejected"):
+            raise ValueError(f"主管 {sid} 的审核创建仍需原任期，请先 orca team review recover {pin['taskId']}")
+    return carried, {p["taskId"]: p["request"] for p in pins
+                     if carry and not p.get("approved") and p.get("request")}
 
 
 def change(state, actor, target, role, manager="auto", *, fixed=None):
@@ -239,6 +296,7 @@ def change(state, actor, target, role, manager="auto", *, fixed=None):
         _apply(state, actor, row, row["role"], row.get("manager"),
                f"待交接至 {role}，直属 {manager or '独立'}，原生派发未解绑")
         return row
+    carried, reviews = _before_epoch_change(state, row, role)
     moves = []
     for child in children:
         if rank > _rank(child["role"]):
@@ -247,10 +305,20 @@ def change(state, actor, target, role, manager="auto", *, fixed=None):
         replacement = manager or _nearest(state, child, child["role"], excluded, scope)
         _require(replacement and _rank(state["sessions"][replacement]["role"]) >
                  _rank(child["role"]), "请先明确下属的新上级，再降级")
+        _before_epoch_change(state, child, child["role"])
         moves.append((child, replacement))
     for child, replacement in moves:
         _apply(state, actor, child, child["role"], replacement)
+    epoch = row["epoch"]
     _apply(state, actor, row, role, manager)
+    # org_mail.changed preserves the same independent Leader's reader on
+    # promotion. Only carry forward an intact, existing direct appointment.
+    if carried or reviews:
+        _require(row["reader"]["epoch"] == row["epoch"])
+        if reviews:
+            row["reviewPromotion"] = dict(previousEpoch=epoch, reader=dict(row["reader"]), requests=reviews)
+        for child in carried:
+            child["managerEpoch"] = row["epoch"]
     return row
 
 
@@ -280,9 +348,20 @@ def depart(state, target, status, actor=None):
         return
     _require(row["status"] in ("active", "closing") or
              (row["status"] == "lost" and status == "closed"), "禁止重放退出记录")
-    for child in _children(state, target):
-        pending = "原上级下线，原生派发待交接" if child.get("native") else None
+    children = _children(state, target)
+    # Preserve the original term on lost -> closed. These links are for
+    # inspection only. _children and can_manage still use the live hierarchy.
+    if row["status"] != "lost":
+        row["departure"] = dict(at=time.time(), epoch=row["epoch"],
+                                children=[child["id"] for child in children])
+    request = (row.get("stopPlan") or {}).get("id") or row.get("stopFence")
+    previous = row["epoch"]
+    for child in children:
+        pending = ORPHANED if child.get("native") else None
+        prior = child["epoch"]
         _apply(state, actor, child, child["role"], None, pending)
+        if request and request == child.get("stopFence"):
+            state["events"][-1].update(stopRequest=request, epochs=[prior, child["epoch"]])
     _invalidate(state, actor, target)
     before = _snapshot(row)
     if row["status"] == "active" and "recovery" in row:
@@ -294,6 +373,8 @@ def depart(state, target, status, actor=None):
     row.update(status=status, manager=None, epoch=_id(), pending=None)
     row.pop("pendingBy", None)
     _record_role(state, actor, "已关闭" if status == "closed" else "失联", row, before)
+    if request:
+        state["events"][-1].update(stopRequest=request, epochs=[previous, row["epoch"]])
     for message in state.get("mail", []):
         if message["to"] == target and message["status"] == "queued":
             message["status"] = "failed"

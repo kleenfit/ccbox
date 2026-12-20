@@ -1,4 +1,5 @@
 """ccbox lead and the host-only handler for orca team. Never accepts a caller ID from the wire."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import org_stop
 import org_review
 import org_recovery as recovery
 from org_state import (ROOT, DEFAULTS, SESSION, Local, badge, change, commit, current, join, eligible,
-                       leave, locked, public, stale, validate_defaults, verify)
+                       leave, locked, public, read_window, stale, validate_defaults, verify)
 from worktree_dispatch import LABELS, docker, own_run
 from worktree_host import Refused, read, require, token
 from grant_dispatch import cid_for
@@ -33,10 +34,41 @@ def preferences(s, data):
     return data
 
 
+def observe(method):
+    # Reader callbacks never own the registry lock during a CLI or Docker
+    # query. Some fences and operation results change without a version bump.
+    with read_window() as deadline:
+        with locked() as snapshot:
+            version = snapshot.get("version")
+        result = method(deepcopy(snapshot))
+        with locked() as current_snapshot:
+            require(current_snapshot.get("version") == version and current_snapshot == snapshot,
+                    "登记已变化，请重新查看")
+        require(time.monotonic() < deadline, "查看超时，范围未知，请按单个 SID 复核")
+        return result
+
+
+def reading(args):
+    return (args[:1] in (("handover",), ("list",), ("requests",), ("audit",), ("recovery",))
+            or args == ("defaults",) or len(args) == 2 and args[0] == "profile")
+
+
+def closeout(sid=None):
+    import org_closeout
+    try:
+        return observe(lambda s: org_closeout.inspect(s, sid))
+    except org_closeout.ERRORS as exc:
+        reason = str(exc) if isinstance(exc,Refused) else "登记不可读、权限不足或查询超时"
+        return dict(version=None, evidenceAt=time.time(), sessions=[], normalExits=[], relations=[],
+                    unknown=[reason + "，范围未知，请保留原对象，使用完整 SID 单独复核"])
+
+
 def ui():
     import lead_ui
     def access(method, version=None):
         try:
+            if version is None:
+                return observe(method)
             with locked() as s:
                 stale(s)
                 require(version is None or version == s["version"], "管理关系已变更，请刷新")
@@ -54,20 +86,29 @@ def ui():
     def recover(sid, version):
         return access(lambda s: recovery.recover(s,sid),version)["detail"]
 
-    return lead_ui.run(lambda: access(view), appoint, defaults,
+    return lead_ui.run(lambda: access(view), appoint, defaults, closeout,
                        recovery=lambda: access(recovery.inventory), recover=recover)
 
 
+def close_host(row):
+    host = verify(row, True)
+    if row.get("mode") == "shell":
+        import org_resources
+        require(org_resources._container(host, row)["state"] == "running", "未核实原 shell 运行实例")
+    return host
+
+
 def close(s, actor, target):
+    import org_closeout
     ids = policy.close_plan(s, actor, target)
     for sid in ids:
         r = s["sessions"][sid]
-        require(not r["native"], "仍有原生派发，请原负责人先按派发号验收并释放")
-        require(not r.get("busy"), "下属有执行中的指令")
-        verify(r, True)
+        org_closeout.before_close(s, r)
+        close_host(r)
     for sid in ids:
         r = s["sessions"][sid]
-        host = verify(r, True)
+        org_closeout.before_close(s, r)
+        host = close_host(r)
         require(cid_for(host, r["term"]) == r["cid"])
         # A durable fence precedes every irreversible stop. Even on a lost
         # receipt the old command path stays disabled until Owner resolves it.
@@ -76,44 +117,59 @@ def close(s, actor, target):
         s["version"] += 1
         commit(s)
         docker(host, "stop", "-t", "5", r["cid"])
-        require(not cid_for(host, r["term"]), "等待核实容器退出，禁止重复停止")
+        engine = (r.get("recovery") or {}).get("engine") or r.get("closingEngine")
+        require((not engine or docker(host, "info", "-f", "{{.ID}}") == engine)
+                and not cid_for(host, r["term"]), "等待核实容器退出，禁止重复停止")
+        org_closeout.record(r, "close", True)
         policy.depart(s, sid, "closed", actor)
         commit(s)
     return dict(closed=ids)
 
 
-def resolve(s, key):
+def resolve(s, key, ending=None):
     """Retire an uncertain operation only with negative Docker and PTY evidence."""
     r = s["sessions"].get(key)
     op = s["starts"].get(key)
     if r:
-        require(r["status"] in ("closing", "lost"))
+        import org_closeout
+        require(r["id"] == key)
+        org_closeout.check_resolution(s, r, ending=ending)
+        if ending is not None:
+            job = r["job"]
+            job.update(previousState=job["state"], state="terminated", endedBy="Owner", endedAt=time.time())
+            policy._record_role(s, None, "明确终止独立任务，未验收", r, policy._snapshot(r))
+            s["events"][-1].update(job=ending, previousState=job["previousState"])
+            s["version"] += 1
+            commit(s)
+            return dict(terminated=ending, sid=key)
+        org_closeout.record(r, "resolve", False)
+        policy.depart(s, key, "closed")
     else:
-        require(op and op["state"] in ("pending", "authorized") and op.get("terminal"),
+        require(ending is None and op and op["state"] in ("pending", "authorized") and op.get("terminal"),
                 "没有可核验的原终端，保留未决记录")
         r = s["sessions"][op["actor"]]
-    term = op["terminal"] if op else r["term"]
-    instance = op["instance"] if op else r["instance"]
+        retire_start(r, op, key)
+    s["version"] += 1
+    commit(s)
+    return dict(retired=key)
+
+
+def retire_start(r, op, key):
+    term, instance = op["terminal"], op["instance"]
     host = Local(r["runtime"], str(ROOT))
     t = host.call("terminal","show","--terminal",term)["terminal"]
     require(t["handle"] == term and t["ptyId"]+":"+t["incarnationId"] == instance
             and t["executionHostId"] == "local" and not cid_for(host, term))
     result = host.call("terminal","read","--terminal",term,"--limit","1")["terminal"]
     require(result["handle"] == term and result["status"] == "exited", "原终端未确认退出")
-    if op:
-        rec = r.get("recovery",{})
-        if rec.get("claim")==key and not rec.get("resumedBy"):
-            require(op["state"]=="pending" and not op.get("session")
-                    and t["connected"] is False and t["writable"] is False,
-                    "续接已经放行或状态不明，不能重新启动")
-            recovery.match_runtime(host,r)
-            rec.pop("claim")
-        op.update(state="retired", checked=time.time())
-    else:
-        policy.depart(s, key, "closed")
-    s["version"] += 1
-    commit(s)
-    return dict(retired=key)
+    rec = r.get("recovery",{})
+    if rec.get("claim")==key and not rec.get("resumedBy"):
+        require(op["state"]=="pending" and not op.get("session")
+                and t["connected"] is False and t["writable"] is False,
+                "续接已经放行或状态不明，不能重新启动")
+        recovery.match_runtime(host,r)
+        rec.pop("claim")
+    op.update(state="retired", checked=time.time())
 
 
 def peer(s, sid):
@@ -159,6 +215,8 @@ def operate(s, actor, args):
         if cmd=="handover" and len(a)==1:
             import org_handover
             return org_handover.inspect(s,a[0])
+        if cmd=="release-check" and len(a)==1:
+            return org_stop.settle(s, a[0])
         if cmd=="stop-check" and len(a)==1:
             return org_stop.reconcile(s,a[0])
         if cmd=="transfer-mail" and len(a)==3:
@@ -181,8 +239,17 @@ def operate(s, actor, args):
             return view(s)
         if cmd == "requests" and not a:
             return s["starts"]
-        if cmd == "resolve" and len(a)==1:
-            return resolve(s, a[0])
+        if cmd == "resolve" and len(a)==2 and a[1]=="--confirm-loss":
+            import org_closeout
+            row = s["sessions"][a[0]]
+            require(row["id"] == a[0])
+            org_closeout.check_loss(s, row)
+            policy.depart(s, a[0], "lost")
+            s["version"] += 1
+            commit(s)
+            return dict(lost=a[0])
+        if cmd == "resolve" and (len(a)==1 or len(a)==3 and a[1]=="--end-job"):
+            return resolve(s, a[0], a[2] if len(a)==3 else None)
         if cmd == "defaults":
             if not a:
                 return s["defaults"]
@@ -344,10 +411,9 @@ def full(priv, args):
 
 def main(mode, *args):
     if mode=="observe":
-        from org_recovery import observe
         with locked() as s:
             r = current(s, args[0])
-        return observe(r)
+        return recovery.observe(r)
     if mode=="isolation":
         from org_state import isolation
         print("on" if isolation() else "off")
@@ -360,9 +426,19 @@ def main(mode, *args):
         return full(args[0], args[1:])
     if mode=="owner" and args==("ui",):
         return ui()
+    if mode=="owner" and args[:1]==("closeout",):
+        operands = args[1:-1] if args[-1]=="--json" else args[1:]
+        require(len(operands)<=1 and (not operands or operands[0]), "请指定单个完整会话 SID")
+        print(json.dumps(closeout(*operands),ensure_ascii=False))
+        return
+    if mode=="owner" and reading(args):
+        result = observe(lambda s: operate(s,None,list(args)))
+        print(json.dumps(result,ensure_ascii=False))
+        return
     with locked() as s:
         if mode=="owner":
-            if args[:1]!=("handover",):
+            # An observation or retirement concerns only the named SID.
+            if args[:1] not in (("release-check",), ("resolve",)):
                 stale(s)
             result = operate(s, None, list(args))
         else:

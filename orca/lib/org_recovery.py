@@ -321,6 +321,8 @@ def decide(s, row):
         return blocked("已处理或冻结","先核实关闭或恢复回执")
     if rec.get("source")!="container" or rec.get("unconfirmed") or row["root"]!=str(ROOT):
         return blocked("身份不明","缺少本版宿主容器记录，宿主会话请在原宿主核验")
+    if (row.get("job") or {}).get("state") == "terminated":
+        return blocked("任务已终止","保留交付和终止记录")
     if (row.get("job") or {}).get("state") in ("accepted","submitted"):
         return blocked("已交付","不能恢复已提交或已验收的任务")
     if rec.get("exitCode") in (0,130,143):
@@ -406,7 +408,7 @@ def handoff(s, previous, target):
             and not old.get("pending") and not rec.get("handoff") and not rec.get("unconfirmed")
             and rec.get("source")=="container" and rec.get("exitCode") not in (None,0,130,143)
             and not any(rec.get(k) for k in ("attached","claim","resumedBy","handedTo"))
-            and (old.get("job") or {}).get("state") not in ("accepted","submitted"),
+            and (old.get("job") or {}).get("state") not in ("accepted","submitted","terminated"),
             "原会话未确认异常退出，或仍有派发及待核事项")
     require(new["role"]=="worker" and not any(new.get(k) for k in ("native","pending","manager","job","busy"))
             and not now.get("handedFrom") and not now.get("resumedFrom") and not now.get("unconfirmed")

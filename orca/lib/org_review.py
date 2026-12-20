@@ -26,14 +26,61 @@ def deps(raw):
 
 
 def tasks(host, r, run):
-    data = host.call("orchestration", "task-list", "--run", run, "--from", r["term"], "--full")
+    # An Owner can observe a detached Run by its pinned ID without impersonating
+    # the departed terminal. All operational review paths still bind --from.
+    source = ("--from", r["term"]) if r is not None else ()
+    data = host.call("orchestration", "task-list", "--run", run, *source, "--full")
     rows = data["tasks"]
     by_id = {token(t["id"]): t for t in rows}
     require(data["runId"] == run and data["legacyReadOnly"] is False
             and len(by_id) == len(rows) == data["count"] and not data.get("hasMore")
+            and not data.get("truncated") and not data.get("nextCursor")
             and all(t["run_id"] == run and deps(t["deps"]) <= by_id.keys() for t in rows),
             "当前 Run 的任务或依赖不完整")
     return by_id
+
+
+def _rework(s, r, host, pin, rows):
+    """Changing the latest dispatch would strand the original release."""
+    decision = pin.get("decision") or {}
+    did = token(decision.get("dispatch"))
+    require(did in pin["returned"], "缺少上次退回的派发记录")
+    matches = [v for v in s["sessions"].values() if v.get("native")
+               and v.get("runtime") == r["runtime"] and (v.get("custody") or {}).get("dispatch") == did]
+    require(len(matches) == 1, "无法确定退回的原员工")
+    worker = matches[0]
+    c = worker["custody"]
+    require(c["generation"] == pin["generation"] and c["coordinator"] == r["term"]
+            and c["endpoint"] == worker["instance"] and worker["common"] == r["common"],
+            "原派发登记或消费代数已变")
+    info = host.call("orchestration", "worker-show", "--dispatch", did, "--full")
+    d, w, res = info["dispatch"], info["worker"], info["terminalResource"]
+    require(res and worker["creator"] == r["id"] and worker["managerEpoch"] == decision["epoch"]
+            and not any(worker.get(k) for k in ("stopFence", "stopPlan", "continuing", "busy"))
+            and d["id"] == w["dispatchId"] == res["ownerDispatchId"] == c["owner"] == did
+            and d["runId"] == c["run"] == pin["runId"] and d["taskId"] == c["task"] == pin["taskId"]
+            and d["creatorDispatchId"] == (r.get("custody") or {}).get("dispatch")
+            and d["status"] == "completed" and w["state"] == "succeeded"
+            and res["endpointId"] == w["runtimeEpoch"] == r["runtime"]
+            and res["endpointIncarnation"] == d["processIncarnation"] == worker["instance"]
+            and res["terminalHandle"] == worker["term"] == w["agentTerminalHandle"] == d["assigneeHandle"]
+            and res["worktreeId"] == worker["tree"] == w["worktreeId"]
+            and res["releaseState"] == "released" and closed(host, info),
+            f"退回派发 {did} 尚未核实释放，请先核对原员工 {worker['id']} 和回收请求")
+    receipt = worker.get("lastCloseout")
+    if receipt:
+        require(receipt.get("dispatch") == did and receipt.get("release") == "released"
+                and receipt.get("operation") in ("worker-release", "release-check"), "原派发结清记录不符")
+    else:
+        # A legacy employee may already have exited before the return.
+        # Recheck the old departure without manufacturing a closeout receipt.
+        require(worker["status"] == "closed", "请先核实退回员工的退出和回收")
+        _departed(host, worker, r, pin, info)
+    if rows[pin["taskId"]]["status"] == "ready":
+        from org_stop import latest
+        binding = dict(run=c["run"], task=c["task"], dispatch=did, term=worker["term"], instance=worker["instance"])
+        require(latest(host, r, binding)["status"] == "completed", "原交付状态已变")
+        check_closeout(r, binding, rows, pin, decision["epoch"], allow_return=True)
 
 
 def guard(s, r, host, args):
@@ -92,16 +139,35 @@ def guard(s, r, host, args):
                 or (sub == "task-update" and rows[source]["status"] == "failed"
                     and org_mail.option(args, "--status") == "ready" and "--result" not in args)),
                 "受审任务须由员工交付，补做请使用 team review return")
+            if sub == "worker-start" and pin.get("returned"):
+                _rework(s, r, host, pin, rows)
         if gate in ancestry and sub != "task-create":
             require(pin.get("approved") and rows[gate]["status"] == "completed"
                     and rows[gate]["result"] == pin["approved"], "下游任务仍待主管验收")
 
 
 def owned(task, r, generation):
-    require(task["created_by_terminal_handle"] == r["term"]
-            and task["created_by_process_incarnation"] == r["instance"]
+    require(task.get("created_by_terminal_handle") == r["term"]
+            and task.get("created_by_process_incarnation") == r["instance"]
+            and type(task.get("created_by_run_generation")) is int
             and task["created_by_run_generation"] == generation,
             "任务创建者、终端实例或消费代数已变")
+
+
+def _carried_open(manager, pin, dispatch):
+    """Only an undecided attempt may use the same reader after promotion."""
+    proof = manager.get("reviewPromotion") or {}
+    reader = manager.get("reader") or {}
+    return (manager["status"] == "active" and manager["role"] in ("director", "od")
+            and not manager.get("native") and proof.get("reader") == reader
+            and reader.get("epoch") == manager["epoch"] and reader.get("id") == pin.get("runId")
+            and reader.get("generation") == pin.get("generation")
+            and pin.get("manager") == manager["id"] and pin.get("runtime") == manager["runtime"]
+            and pin.get("managerEpoch") and proof.get("previousEpoch") == pin["managerEpoch"]
+            and pin.get("request") and not pin.get("pending")
+            and proof.get("requests", {}).get(pin.get("taskId")) == pin["request"]
+            and not pin.get("approved") and dispatch not in pin.get("returned", {})
+            and (pin.get("decision") or {}).get("dispatch") != dispatch)
 
 
 def _departed(host, worker, manager, pin, info):
@@ -109,7 +175,9 @@ def _departed(host, worker, manager, pin, info):
     # report can be reviewed. A missing bridge alone is not evidence of exit.
     old = worker.get("recovery") or {}
     require(worker["status"] in ("lost", "closed") and worker["manager"] is None
-            and worker.get("managerEpoch") == pin.get("managerEpoch") == manager["epoch"]
+            and worker.get("managerEpoch") == manager["epoch"]
+            and (pin.get("managerEpoch") == manager["epoch"]
+                 or _carried_open(manager, pin, info["dispatch"]["id"]))
             and old.get("source") == "container" and old.get("handoff") is False
             and old.get("previousManager") == manager["id"]
             and old.get("previousRole") == worker["role"] in ("worker", "leader")
@@ -188,7 +256,7 @@ def _attempt(s, r, host, pin, source, dispatch=None):
     return res["terminalHandle"]
 
 
-def delivery(s, r, host, pin, source, dispatch):
+def _report(pin, source, dispatch, term):
     """A reopened native task may retain the *old* worker_report."""
     require(source["status"] == "completed" and source.get("result"), "尚无本次成功交付")
     try:
@@ -200,22 +268,38 @@ def delivery(s, r, host, pin, source, dispatch):
     message = token(report.get("messageId"))
     require(dispatch not in pin["returned"] and message not in pin["returned"].values(),
             "上次交付已退回，请等待补做")
-    term = _attempt(s, r, host, pin, source, dispatch)
-    require(report["reportedBy"] == report["completedBy"] == term, "最新派发与交付人不符")
+    require(report.get("reportedBy") == report.get("completedBy") == term, "最新派发与交付人不符")
     return message
 
 
-def reconcile(s, r, pin, rows):
-    """Recover a lost response only from a unique native operation marker."""
+def delivery(s, r, host, pin, source, dispatch):
+    require(source["status"] == "completed" and source.get("result"), "尚无本次成功交付")
+    term = _attempt(s, r, host, pin, source, dispatch)
+    return _report(pin, source, dispatch, term)
+
+
+def _gate(r, pin, rows):
     source = rows[pin["taskId"]]
     owned(source, r, pin["generation"])
-    matches = [t for t in rows.values() if t["spec"] == pin["spec"]
+    matches = [t for t in rows.values() if t.get("spec") == pin["spec"]
                and t["id"] == pin.get("reviewId", t["id"])]
     require(len(matches) == 1, "未确认唯一审核任务，请 team review recover " + source["id"]
             + " 核对原请求 " + pin["request"])
     gate = matches[0]
     owned(gate, r, pin["generation"])
     require(deps(gate["deps"]) == {source["id"]}, "审核任务身份或依赖已变")
+    return source, gate
+
+
+def _consistent(pin, gate):
+    require((not pin.get("approved") and gate["status"] in ("pending", "ready"))
+            or (pin.get("approved") and gate["status"] == "completed" and gate.get("result") == pin["approved"]),
+            "原生审核状态与桥记录不符")
+
+
+def reconcile(s, r, pin, rows):
+    """Recover a lost response only from a unique native operation marker."""
+    source, gate = _gate(r, pin, rows)
     pending = pin.get("pending")
     if pending:
         if pending["action"] == "return":
@@ -229,18 +313,74 @@ def reconcile(s, r, pin, rows):
         else:
             require(pending.get("phase") in (None, "issued") and gate["status"] in ("pending", "ready"),
                     "审核任务与原请求状态冲突，需人工核对")
+        if pending["action"] in ("approve", "return") and pending.get("decision"):
+            pin["decision"] = pending["decision"]
+            # The opening epoch remains in the decision. Only an actual supervisor
+            # decision pins the appointment used for subsequent delivery checks.
+            pin["managerEpoch"] = pending["decision"]["epoch"]
         pin["reviewId"] = gate["id"]
         del pin["pending"]
         commit(s)
-    require((not pin.get("approved") and gate["status"] in ("pending", "ready"))
-            or (pin.get("approved") and gate["status"] == "completed" and gate["result"] == pin["approved"]),
-            "原生审核状态与桥记录不符")
+    _consistent(pin, gate)
     return dict(runId=pin["runId"], taskId=source["id"], reviewId=gate["id"],
                 taskStatus=source["status"], reviewStatus=gate["status"], returns=len(pin["returned"]))
 
 
 def _digest(rows):
     return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+
+def closeout_pin(s, b):
+    pins = [p for p in s.get("reviews", ()) if p["runtime"] == b["runtime"]
+            and p["runId"] == b["run"] and p["taskId"] == b["task"]]
+    require(len(pins) <= 1, "审核记录不唯一")
+    return pins[0] if pins else None
+
+
+def check_closeout(r, b, rows, pin, epoch, *, allow_return=False, unfinished=False):
+    """Read only. Never recover a pending decision or enter the live management path."""
+    prefix = "主管验收 " + b["task"] + " "
+    gates = [t["id"] for t in rows.values() if (t.get("spec") or "").startswith(prefix)
+             and b["task"] in deps(t["deps"])]
+    if pin is None:
+        require(not gates, "缺少对应的审核记录")
+        return
+    decision = pin.get("decision") or {}
+    dispatch = b["dispatch"]
+    require(not pin.get("pending") and pin.get("manager") == r["id"]
+            and epoch and (pin.get("managerEpoch") == epoch
+                           or (unfinished and epoch == r["epoch"] and _carried_open(r, pin, dispatch)))
+            and type(pin.get("generation")) is int and pin["generation"] == r["reader"]["generation"]
+            and pin.get("reviewId") and gates == [pin["reviewId"]]
+            and pin.get("request") and pin.get("spec") == prefix + pin["request"],
+            "审核未完成、证据不足或归属已变")
+    source, gate = _gate(r, pin, rows)
+    _consistent(pin, gate)
+    require(gate.get("dispatch_id") is None and gate.get("assignee_handle") is None
+            and source.get("dispatch_id") in (None, dispatch), "审核任务或源任务派发已变")
+    if unfinished:
+        # A stopped/failed attempt has no successful delivery to approve. Leave
+        # the gate intact and never use this exception after manager departure.
+        require(not pin.get("approved") and not gate.get("result")
+                and dispatch not in pin["returned"] and decision.get("dispatch") != dispatch
+                and (gate["status"] == "pending" or (gate["status"] == "ready" and pin["returned"])),
+                "未核实原待审任务")
+        return
+    # A valid independent promotion can precede approval on the same reader.
+    # Both the opening and the decision epochs were pinned before the update.
+    require(decision.get("openedEpoch") and decision.get("epoch") == epoch
+            and decision.get("dispatch") == dispatch and decision.get("request")
+            and decision.get("message") and decision.get("digest") == _digest(source.get("result")),
+            "审核后任期、原交付或退回记录变化")
+    if pin.get("approved"):
+        require(pin["approved"] == "ccbox approve " + dispatch + " " + decision["request"]
+                and decision["message"] == _report(pin, source, dispatch, b["term"]),
+                "验收标记与该派发交付不符")
+    else:
+        require(allow_return and gate["status"] == source["status"] == "ready"
+                and not gate.get("result") and pin["returned"].get(dispatch) == decision["message"]
+                and source["result"].startswith("ccbox return " + dispatch + " " + decision["request"] + " "),
+                "未核实本次退回补做")
 
 
 def _issue_open(s, r, host, pin, rows):
@@ -343,7 +483,13 @@ def review(s, r, args):
             argv = ["task-update", "--id", pin["taskId"], "--status", "ready", "--result", marker+" "+reason]
         else:
             argv = ["task-update", "--id", key, "--status", "completed", "--result", marker]
-        pin["pending"] = dict(action=action, request=request, marker=marker, dispatch=dispatch, message=message)
+        # Bind the decision before sending. Keep neither the report body nor the return reason.
+        result_value = argv[-1] if action == "return" else rows[pin["taskId"]]["result"]
+        decision = dict(request=request, dispatch=dispatch, message=message, epoch=r["epoch"],
+                        openedEpoch=(pin.get("decision") or {}).get("openedEpoch", pin["managerEpoch"]),
+                        digest=_digest(result_value))
+        pin["pending"] = dict(action=action, request=request, marker=marker, dispatch=dispatch,
+                              message=message, decision=decision)
     org_mail.authorize(s, r, host, run)
     commit(s)  # durable before the first potentially successful native write
     receipt = host.call("orchestration", *argv, "--run", run, "--from", r["term"],

@@ -5,6 +5,7 @@ import select
 import signal
 import sys
 import termios
+import time
 import tty
 import unicodedata
 
@@ -168,8 +169,84 @@ class Recovery:
         return ["↑↓ 选择单个会话  Enter 核对  R 刷新", "X 返回当前员工  Q 退出"]
 
 
+class Closeout:
+    """Two depths of read-only evidence. No command or confirmation callback."""
+    def __init__(self, query):
+        self.query, self.sid, self.index, self.scroll = query, None, 0, 0
+        self.page = query()
+        self.history = False
+
+    def rows(self):
+        return self.page.get("normalExits", []) if self.history and not self.sid else self.page["sessions"]
+
+    def key(self, key):
+        rows = self.rows()
+        if not self.sid and key in ("h", "H"):
+            self.history = not self.history
+            self.index = self.scroll = 0
+            return
+        if key in ("r", "R", "\x1b", "left"):
+            if key in ("\x1b", "left"):
+                self.sid = None
+            self.page = self.query(self.sid)
+            self.index = self.scroll = 0
+        elif key in ("up","down"):
+            step = 1 if key == "down" else -1
+            if self.sid:
+                self.scroll = max(0, self.scroll + step)
+            else:
+                self.index = max(0, min(len(rows)-1, self.index + step))
+        elif rows and not self.sid and key in ("\r", "\n", "right"):
+            sid = rows[self.index]["id"]
+            self.page = self.query(sid)
+            self.sid = sid
+            self.scroll = 0
+
+    def draw(self, line, width, height):
+        rows = self.rows()
+        capacity = max(1, height-6)
+        section = "会话详情" if self.sid else ("正常退出记录" if self.history else "待核项")
+        line("ccbox lead  收尾核对 · 只读  " + section + "  C 返回员工")
+        line(clean(next(iter(self.page["unknown"]), "仅覆盖宿主登记，先叶子后主管")))
+        if not self.sid:
+            start = max(0, min(self.index-capacity//2, len(rows)-capacity))
+            for i, row in enumerate(rows[start:start+capacity], start):
+                reason = "原容器正常退出" if self.history else next(iter(row["blockers"] + row["unknown"]), row["status"])
+                line(("> " if i == self.index else "  ") + clean(row["id"] + "  " + reason))
+            if not rows:
+                line("无可确认的独立 Worker 正常退出记录" if self.history else "未见待核登记，未登记资源状态未知")
+        elif rows:
+            row = rows[0]
+            line("SID  " + clean(self.sid))
+            body = [row["role"]+"  "+row["status"]+"  直属 "+str(row["manager"] or "无"),
+                    "核对时间 "+time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["evidenceAt"]))]
+            if row.get("disposition") == "normal_exit":
+                body.append("独立 Worker 原容器正常退出，退出码 0。保留原登记，不自动恢复或回收")
+            body.extend(row["blockers"] + row["unknown"])
+            body.extend(k+"  "+str(v) for k,v in row["task"].items())
+            if row.get("reviewDecision"):
+                labels = {"approved":"已批准", "returned":"已退回", "pending":"待审核"}
+                body.append("本次派发历史审核  " + labels.get(row["reviewDecision"], "未知"))
+            for k,v in (row.get("native") or {}).items():
+                body.append(k+"  "+str(v))
+            for k,v in row.get("resources",{}).items():
+                if k != "unknown":
+                    body.append(k+"  "+v["state"]+"  "+v.get("note",v.get("evidence","")))
+            for item in self.page["relations"]:
+                body.append(item["state"]+"  "+item["id"]+"  经 "+item["via"])
+            for action in row["actions"]:
+                body.append(action["actor"]+"  "+action["action"]+"  "+action.get("condition",""))
+            self.scroll = min(self.scroll, max(0,len(body)-capacity))
+            for text in body[self.scroll:self.scroll+capacity]:
+                line(clean(text))
+        switch = "" if self.sid else ("H 待核项  " if self.history else
+                    "H 正常退出 " + str(len(self.page.get("normalExits", []))) + "  ")
+        return ["↑↓ 选择或滚动  Enter 查单人  Esc 返回清单", switch + "R 刷新  C 当前员工  Q 退出"]
+
+
 class Screen:
-    def __init__(self, load, change, defaults, *, recovery=None, recover=None):
+    def __init__(self, load, change, defaults, closeout=None, *, recovery=None, recover=None):
+        self.closeout, self.closing = closeout, None
         self.load, self.change, self.defaults = load, change, defaults
         self.recovery, self.recover = recovery, recover
         self.interrupted = None
@@ -276,6 +353,18 @@ class Screen:
         self.message = ""
         if key in ("q", "Q", "\x03", "\x04"):
             return False
+        if key in ("c","C") and self.closeout and not self.settings and not self.interrupted:
+            if self.closing:
+                self.closing = None
+                self.refresh()
+            elif self.dirty():
+                self.message = "请先确认或取消修改"
+            else:
+                self.closing = Closeout(self.closeout)
+            return True
+        if self.closing:
+            self.closing.key(key)
+            return True
         if key in ("x", "X") and self.recovery and not self.settings:
             if self.interrupted:
                 self.interrupted = None
@@ -341,7 +430,9 @@ class Screen:
                 text = text[:od_at] + "\033[31mO_Director\033[0m" + text[od_at+10:]
             lines.append(text)
 
-        if self.interrupted:
+        if self.closing:
+            hints = self.closing.draw(line, width, height)
+        elif self.interrupted:
             hints = self.interrupted.draw(line, width, height, self.message)
         elif self.settings:
             line("ccbox lead  2 / 2  默认启动权限  S 当前员工")
@@ -358,7 +449,7 @@ class Screen:
             line("只影响 Codex 新启动和恢复，现有会话不变。")
             next_role = self.options[self.field()]
         else:
-            extra = "  X 异常会话" if self.recovery else ""
+            extra = ("  C 收尾" if self.closeout else "") + ("  X 异常会话" if self.recovery else "")
             title = "ccbox lead" if compact else "ccbox lead  1 / 2"
             settings = "S 默认" if compact else "S 启动权限"
             line(f"{title}  当前员工 {len(self.rows)} 人  {settings}" + extra)
@@ -390,6 +481,9 @@ class Screen:
                     who = "#" + self.numbers[manager] + " " + clean(manager)
                 else:
                     who = "独立" if row["role"] in ("director", "od") else "待指定"
+                    if (manager is None and row["role"] == "worker" and row.get("native") is False
+                            and not any(row.get(k) for k in ("creator", "job", "pending"))):
+                        who = "独立 Worker"
                 line("会话  " + clean(row["id"]) + "  ·  " + clean(row["status"]))
                 line("直属  " + who)
                 line("目录  " + clip(clean(row["project"]), width-6, True))
@@ -399,7 +493,7 @@ class Screen:
                     line("拟改为  " + ROLES[self.proposed], 5 if self.proposed == "od" else None)
             else:
                 line("会话已变化，请用 ↑ ↓ 重新选择" if self.rows else "当前没有员工")
-        if not self.interrupted:
+        if not self.interrupted and not self.closing:
             if self.message:
                 line(self.message)
             elif self.dirty() and (next_role == "od" or self.settings and any(
@@ -471,11 +565,11 @@ def readkey(fd):
     return data.decode("ascii", "ignore")
 
 
-def run(load, change, defaults, *, recovery=None, recover=None):
+def run(load, change, defaults, closeout=None, *, recovery=None, recover=None):
     fd, out = sys.stdin.fileno(), sys.stdout.fileno()
     if not os.isatty(fd) or not os.isatty(out):
         raise ValueError("交互式职级管理需要终端")
-    screen = Screen(load, change, defaults, recovery=recovery, recover=recover)
+    screen = Screen(load, change, defaults, closeout, recovery=recovery, recover=recover)
     color = "NO_COLOR" not in os.environ and os.environ.get("TERM", "") not in ("", "dumb")
     with terminal(fd, out):
         previous = None

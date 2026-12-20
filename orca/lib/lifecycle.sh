@@ -188,7 +188,7 @@ prepare_stop() {
     return 1
   fi
   if ! team_tool stop-issue "$PRIV" "$OWN_SUB" "$OWN_DISPATCH" "$OWN_TERM" "$OWN_RESOURCE" \
-      "$OWN_INSTANCE" "$OWN_PRE_IDS" > "$PRIV/err" 2>&1; then
+      "$OWN_INSTANCE" "$OWN_PRE_IDS" "$OWN_AUTO_RELEASE" > "$PRIV/err" 2>&1; then
     OWN_WHY="停止范围未核实，未执行。$(head -c 512 "$PRIV/err")"
     return 1
   fi
