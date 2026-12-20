@@ -385,6 +385,13 @@ def main(mode, *args):
                 return
             if mode=="begin":
                 return gate(s, r, args)
+            if mode=="team" and args[:1]==["guide"]:
+                # A help lookup must not reap stale sessions, deliver notices
+                # or open a native command transaction. Still verify custody.
+                from org_guide import guide
+                verify(r, True)
+                print(json.dumps(guide(r, args[1:]), ensure_ascii=False))
+                return
             stale(s)
             host = verify(r, True)
             if mode=="runs":

@@ -21,8 +21,8 @@ reply_deny() {   # $1 请求编号，$2 原因
   : > "$PRIV/out"
   {
     printf 'ccbox: 桥没有放行这条命令：%s\n' "$2"
-    printf '容器里的 orca 只转发 worker 用的这几条：orca orchestration send / check / reply / ask / brief / request-show / task-update --note。\n'
-    printf '别的 Orca 操作请把命令写给用户，让他在 Mac 上执行；不要换个写法重试。\n'
+    printf '已登记会话用 orca team me 核对身份，用 orca team guide 查询流程。未登记时可查看镜像内的 /opt/ccbox/guide.md（若有）。\n'
+    printf '无法核实请交给 Owner 在 Mac 上复核，不要换个写法重试。\n'
   } > "$PRIV/err"
   reply "$1" 126
 }
@@ -71,6 +71,10 @@ handle() {   # 处理一行请求
         ARGS+=("$v")
         KIND+=(A) ;;
       F:*)
+        if [ "${ARGS[0]:-}" = team ] && [ "${ARGS[1]:-}" = guide ]; then
+          reply_deny "$id" '用法 orca team guide [worker|leader|director|worktree|recovery]'
+          return 0
+        fi
         f=$((f + 1))
         if [ "$f" -gt 2 ]; then log "拒绝 #$id 文件太多"; reply_deny "$id" "一条命令最多带 2 个文件"; return 0; fi
         if [ -n "$(printf '%s' "${t#F:}" | tr -d 'A-Za-z0-9+/=' | head -c 1)" ]; then

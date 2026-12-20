@@ -3,7 +3,7 @@
 #
 # 容器里没有真的 orca，也连不到 Mac 上的 Orca。这个脚本把你敲的参数原样交给 Mac 上的
 # ccbox 桥（ccbox 目录下的 orca/bridge）；桥核对白名单后用真的 orca 执行，再把输出和
-# 退出码带回来。能用的只有 orca orchestration 里 worker 用的那几条，其余会被桥拒绝并说明原因。
+# 退出码带回来。已登记会话用 orca team guide 查询当前流程。
 #
 #   orca <参数…>     转发一条命令
 #   orca __relay     由 Mac 上的桥通过 docker exec 启动，在容器里替上面的调用传话
@@ -91,8 +91,18 @@ file_token() {   # $1 = 文件路径，或 - 表示标准输入。输出 F:<内�
 }
 
 call() {
-  local line a prev="" tok i n reply rc out errtxt waited
+  local line a prev="" tok i n reply rc out errtxt waited guide_hint=""
   [ $# -gt 0 ] || set -- --help
+
+  # Reject file options before the generic encoder can open a path or stdin.
+  # The host checks the topic independently of this convenience check.
+  if [ "$1" = team ] && [ "${2:-}" = guide ]; then
+    guide_hint="无法核实身份。可查看镜像内的 /opt/ccbox/guide.md（若有），仅处理已获准的本地业务。"
+    case "$#:${3:-}" in
+      2:|3:worker|3:leader|3:director|3:worktree|3:recovery) ;;
+      *) err '用法 orca team guide [worker|leader|director|worktree|recovery]'; exit 126 ;;
+    esac
+  fi
 
   # 等桥接上（容器刚起来的头几秒桥还在连）
   i=0
@@ -100,7 +110,7 @@ call() {
   while ! relay_alive; do
     if [ "$i" -ge "$n" ]; then
       err "这个会话没有连到 Orca。要么 ccbox 不是从 Orca 的终端里启动的，要么 Mac 上的桥没起来（看 ccbox 目录下的 orca/log/bridge.log）。"
-      err "需要的 Orca 操作请写好命令，让用户在 Mac 上执行。"
+      err "${guide_hint:-需要的 Orca 操作请写好命令，让用户在 Mac 上执行。}"
       exit 69
     fi
     sleep 0.1
@@ -140,11 +150,11 @@ call() {
   n=$((WAIT_REPLY * 10))
   while [ ! -f "$DIR/r.$ID" ]; do
     if [ "$waited" -ge "$n" ]; then
-      err "等了 $WAIT_REPLY 秒没有结果。命令可能已经在 Mac 上执行了：不要直接重试，先用 orca orchestration request-show 核对。"
+      err "等了 $WAIT_REPLY 秒没有结果。${guide_hint:-命令可能已经在 Mac 上执行了：不要直接重试，先用 orca orchestration request-show 核对。}"
       exit 75
     fi
     if [ $((waited % 20)) -eq 19 ] && ! relay_alive; then
-      err "和 Mac 的连接断了（桥退出了）。"
+      err "和 Mac 的连接断了（桥退出了）。$guide_hint"
       exit 69
     fi
     sleep 0.1

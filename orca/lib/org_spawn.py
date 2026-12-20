@@ -59,8 +59,7 @@ def argv(opts, profile):
     if "--effort" in opts:
         eff = opts["--effort"]
         args.extend(["-c", f'model_reasoning_effort="{eff}"'] if agent == "codex" else ["--effort", eff])
-    args.append("这是独立 ccbox 会话。先执行 orca team me 和 orca team inbox。"
-                "用 orca team complete 加交付说明汇报，管理者变动时重新核对。任务如下\n" + opts["--spec"])
+    args.append("独立任务。先核对当前任职和本单，按独立任务流程交付一次。\n" + opts["--spec"])
     return args
 
 

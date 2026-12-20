@@ -26,11 +26,6 @@ if [ "${CCBOX_AGENT:-claude}" = codex ]; then
     exit 1
   fi
   [ -e "$cx/config.toml" ] || cp /opt/ccbox/seed/codex-config.toml "$cx/config.toml"
-  # 环境说明每次启动都换成镜像里的最新版（ccbox build 之后就能生效）。
-  # 第一行带 ccbox-managed 才覆盖；你把那一行删掉，这个文件就归你自己管了。
-  if [ ! -e "$cx/AGENTS.md" ] || head -n 1 "$cx/AGENTS.md" | grep -q 'ccbox-managed'; then
-    cp /opt/ccbox/codex/AGENTS.md "$cx/AGENTS.md"
-  fi
   # 「Trust this folder?」：Codex 每进一个没记录过的仓库都会停下来问，没人按回车就卡住
   # （Orca 派的活会一直等）。启动前把当前项目记成信任；login 时在家目录里，不用记。原因见脚本开头。
   if [ "$PWD" != "$HOME" ]; then
@@ -48,10 +43,6 @@ if [ "${CCBOX_AGENT:-claude}" = agy ]; then
   mkdir -p "$gm/antigravity-cli"
   # 默认设置只在第一次放一次，之后归你改（agy 自己也会往这个文件里写）
   [ -e "$gm/antigravity-cli/settings.json" ] || cp /opt/ccbox/seed/agy-settings.json "$gm/antigravity-cli/settings.json"
-  # 环境说明：~/.gemini/AGENTS.md 是 agy 的全局规则文件。和 Codex 那份一样，第一行带 ccbox-managed 才覆盖
-  if [ ! -e "$gm/AGENTS.md" ] || head -n 1 "$gm/AGENTS.md" | grep -q 'ccbox-managed'; then
-    cp /opt/ccbox/agy/AGENTS.md "$gm/AGENTS.md"
-  fi
   # 「要不要信任这个目录」：agy 只认一模一样的路径，每个新 worktree 都会问一次，没人答就卡住。
   # 启动前把当前目录记成信任。原因见脚本开头。
   python3 -I /opt/ccbox/agy/trust.py "$gm/antigravity-cli/settings.json" || true
@@ -72,6 +63,17 @@ if [ "${CCBOX_AGENT:-claude}" = cursor ]; then
   fi
   # 「要不要信任这个目录」：每个新 worktree 都会问一次，没人答就卡住。启动前先放好信任标记。
   python3 -I /opt/ccbox/cursor/trust.py "$cu" || true
+fi
+
+# 只安装本地短规则，不等桥、不触发模型。自管卷冲突时保留原文件。
+if [[ "${CCBOX_AGENT:-claude}" = codex || "${CCBOX_AGENT:-claude}" = agy ]]; then
+  if supplement="$(python3 -I /opt/ccbox/guide.py "$CCBOX_AGENT" "$@")"; then
+    if [ -n "$supplement" ] && [ "${1:-}" = codex ]; then
+      set -- codex -c "$supplement" "${@:2}"
+    fi
+  else
+    echo "ccbox: 未能自动安装说明，可在容器内读 /opt/ccbox/guide.md" >&2
+  fi
 fi
 
 # 在最终的容器客户端上判断能力。宿主的 codex 可能是另一个版本或 Orca 的 shell 函数。
