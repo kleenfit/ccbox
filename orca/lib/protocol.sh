@@ -30,7 +30,7 @@ reply_deny() {   # $1 请求编号，$2 原因
 handle() {   # 处理一行请求
   local line="$1" id n i t v f size deferred="" GATED=""
   T=()
-  IFS=' ' read -r -a T <<< "$line"
+  IFS=' ' read -r -a T < <(printf "%s\n" "$line")
   if [ "${T[0]:-}" != Q ]; then log "忽略一行看不懂的内容（${#line} 字节）"; return 0; fi
   id="${T[1]:-}"
   case "$id" in

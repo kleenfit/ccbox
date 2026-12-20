@@ -39,6 +39,21 @@ deny_reason() {
   case "$p" in
     */Dockers|*/Dockers/*|*/Dockers_*) echo "这里放着 Docker 的磁盘映像"; return ;;
   esac
+  # 业务目录、-r/-w、Git 自动发现的主仓和同仓工作树必须走相同边界。
+  # 自动发现不安全的目录直接跳过。显式挂载在启动 Docker 前拒绝。
+  local policy="$CCBOX_DIR/lib/maintenance_mounts.py"
+  if [ ! -x /usr/bin/python3 ]; then
+    echo "缺少 /usr/bin/python3，无法核实挂载来源"; return
+  fi
+  if [ ! -f "$policy" ] || [ -L "$policy" ] || [ -L "$CCBOX_DIR/lib" ]; then
+    echo "无法核实 ccbox 维护目录挂载检查程序"; return
+  fi
+  if ! (
+    export CCBOX_TEST_TOKEN CCBOX_TEST_ROOT CCBOX_TEST_CASE CCBOX_TEST_SOURCE
+    exec /usr/bin/python3 -ISB -X utf8 "$policy" "$PROJ" "$p"
+  ); then
+    echo "ccbox 维护目录受保护，或 /usr/bin/python3 挂载校验失败"; return
+  fi
   echo ""
 }
 

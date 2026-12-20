@@ -59,6 +59,9 @@
 #   serve 和 --strict 只支持 claude。Orca 里它们的启动命令填 ccbox，参数填 --agent 名字 --
 set -eo pipefail
 unset CDPATH
+# Host-only fixture proof. Keep it out of Git, Docker, the bridge and client
+# processes, including the tools used to resolve this launcher.
+export -n CCBOX_TEST_TOKEN CCBOX_TEST_ROOT CCBOX_TEST_CASE CCBOX_TEST_SOURCE
 # ---- 找到 ccbox 所在的目录（~/.local/bin/ccbox 是指向这里的软链接）
 self="$0"
 while [ -L "$self" ]; do

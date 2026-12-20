@@ -9,12 +9,23 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import unicodedata
 
 from worktree_host import Refused, require
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# Share the launcher's exclusion list. Never import a module from a project.
+_POLICY = ROOT / "lib/maintenance_mounts.py"
+if _POLICY.parent.is_symlink() or _POLICY.is_symlink() or not _POLICY.is_file():
+    raise ImportError("无法核实挂载检查程序")
+sys.path.insert(0, str(_POLICY.parent))
+try:
+    import maintenance_mounts
+finally:
+    sys.path.pop(0)
+
 BIND = re.compile(r"type=bind,source=([^,]+),target=([^,]+)(,readonly)?")
 SYSTEM = set("system library applications private usr opt etc var tmp bin sbin dev cores "
              "proc sys run root".split())
@@ -52,7 +63,7 @@ def _internal(name):
             or name.startswith(("dockers_", "ccbox-orca.")))
 
 
-def _kind(value):
+def _kind(value, project=None):
     key = _key(value)
     parts = Path(key).parts
     home = _key(Path.home())
@@ -61,7 +72,9 @@ def _kind(value):
             or (parts[1] == "volumes" and len(parts) == 3)
             or _within(key, "/home/dev") or _within(home, key)
             or (_within(key, home) and key[len(home)+1:].split("/")[0] in CREDENTIALS)
-            or _within(key, _key(ROOT)) or _within(_key(ROOT), key)
+            or maintenance_mounts.private(value, project or value)
+            or (ROOT != maintenance_mounts.WORKSPACE and _within(key, _key(ROOT)))
+            or _within(_key(ROOT), key)
             or any(_internal(name) for name in parts)):
         return "private"
     return "git" if ".git" in parts else "business"
@@ -93,7 +106,7 @@ def _directory(value, device=None):
         os.close(fd)
 
 
-def _binds(mounts):
+def _binds(mounts, project):
     rows, seen = {}, set()
     for mount in mounts:
         match = BIND.fullmatch(mount)
@@ -103,7 +116,7 @@ def _binds(mounts):
         _path(target)
         require(_key(target) not in seen, "挂载目标重复或存在别名")
         seen.add(_key(target))
-        kind = _kind(target)
+        kind = _kind(target, project)
         if kind == "business" and source != target:
             kind = "private"
         rows[target] = dict(kind=kind, mode="ro" if readonly else "rw", bind=mount)
@@ -112,7 +125,7 @@ def _binds(mounts):
 
 def snapshot(project, mounts):
     """Capture each actual bind once at launch, without walking its contents."""
-    rows = _binds(mounts)
+    rows = _binds(mounts, project)
     require(project in rows and rows[project]["mode"] == "rw", INVALID)
     try:
         for path, row in rows.items():
@@ -204,7 +217,7 @@ def plan(snapshot, requests):
             require(isinstance(pair, list) and len(pair) == 2 and pair[0] in ("ro", "rw"),
                     INVALID)
             mode, path = pair[0], _requested(pair[1])
-            require(path not in paths and _kind(path) == "business", INVALID)
+            require(path not in paths and _kind(path, snapshot["project"]) == "business", INVALID)
             covering = [p for p in layers if _within(path, p)]
             require(covering, INVALID)
             owner = layers[max(covering, key=len)]
@@ -249,11 +262,13 @@ def check_project(plan, worker_project):
 
 def merge(plan, worker_project, mounts, explicit_ro=()):
     """Merge only business paths into the normal Worker launcher's bind list."""
-    rows = _binds(mounts)
+    rows = _binds(mounts, worker_project)
     require(worker_project in rows and rows[worker_project]["mode"] == "rw"
             and rows[worker_project]["kind"] == "business", INVALID)
     paths = plan["paths"]
     check_project(plan, worker_project)
+    for path, mode in paths.items():
+        require(_kind(_path(path), worker_project) == "business" and mode in ("ro", "rw"), INVALID)
     for p in explicit_ro:
         # Explicit Worker -r is a host constraint, distinct from the default
         # read-only view of the main checkout which admits narrow exceptions.
@@ -268,7 +283,6 @@ def merge(plan, worker_project, mounts, explicit_ro=()):
         raise Refused(CHANGED) from exc
     result = {p: row["bind"] for p, row in rows.items()}
     for path, mode in paths.items():
-        require(_kind(_path(path)) == "business" and mode in ("ro", "rw"), INVALID)
         if path == worker_project:
             continue  # own tree keeps its normal access even below a read-only parent
         for p, row in rows.items():
