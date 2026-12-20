@@ -158,7 +158,7 @@ def start(s, actor, args):
     checks = {p: "ro" for p in grant["guards"]} if grant else {}
     if grant:
         checks.update(grant["paths"])
-    physical = inspect(host, row["cid"], leader, checks)
+    physical = inspect(host, row["cid"], leader, checks, leader_source=True)
     place = Placement(row, opts["--worktree"])
     tree = place.target
     require(not any(t["state"] == "pending" and t["tree"] == tree["instanceId"]
@@ -224,7 +224,7 @@ def launch(s, row, key, place, agent, args, role, separate, isolation, requests,
             require(plan(leader["snapshot"], requests) == grant)
         actual = inspect(place, new["cid"], launch_data(priv), checks, uid)
         if delegation:
-            require(actual == physical == inspect(host, row["cid"], leader, checks))
+            require(actual == physical == inspect(host, row["cid"], leader, checks, leader_source=True))
             verify(row, True)
             new.update(role=role, job=dict(id=uid, state="working"))
             record(s, new, actor)

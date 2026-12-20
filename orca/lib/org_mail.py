@@ -1,10 +1,20 @@
 """A Run reader is a capability of one appointment, terminal instance and generation."""
+import base64
+from copy import deepcopy
+import hashlib
+import json
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import uuid
 
 from worktree_host import Refused, decode, read, require, token
 
 PENDING = "旧 Run 邮箱待解绑。原生仍可能提示收信，请 Owner 核对 lead transfer-mail"
+REVIEW = "本次邮箱结果待核实，请原会话运行 orca team mail-check，勿重复收信或创建 Run"
+WIRE = 524288
+CHUNK = 262144
 STALE = "未核实本届任命的 Run 与消费代数，禁止处理旧信或重派"
 MAIL = {"check", "reply", "send", "ask", "request-show"}
 MUTATE = {"worker-start", "task-create", "task-update", "run-create"}
@@ -42,6 +52,9 @@ def changed(row, before):
     if before["manager"] == row.get("manager") and before["role"] == row["role"]:
         return
     row.pop("receipts", None)
+    # An unresolved check is not a new appointment, even after promotion.
+    if row.get("mailPending") == REVIEW:
+        row["mailPending"] = PENDING
     if not reader:
         return
     if (before["role"], row["role"]) in (("leader","director"), ("leader","od"),
@@ -61,20 +74,53 @@ def mailbox(host, row, *, run=None, history=False):
     return host.call("orchestration", "check", *args)
 
 
+def _complete(page):
+    items = page["messages"]
+    require(isinstance(items, list) and type(page.get("count")) is int
+            and page["count"] == len(items) and not page.get("acknowledged")
+            and not page.get("hasMore") and not page.get("nextCursor") and not page.get("truncated")
+            and len({token(m["id"]) for m in items}) == len(items), "邮箱分页或条数不完整")
+    return items
+
+
 def direct_unread(host, row):
-    """An implicit peek can select a fixed Leader's downstream Run instead.
-    Ask only for the recorded upstream mailbox. No arbitrary inbox selector
-    or message text is ever returned to an employee by this helper.
+    """inbox is a newest-first *prefix*, not a page with a total or a cursor.
+
+    Grow the prefix with overlap. A page full to the requested limit (including
+    exactly 50) cannot prove exhaustion. Also ask the exact Dispatch for unread
+    mail, independently of the implicit terminal's choice of downstream Run.
     """
     c = row["custody"]
-    target = "dispatch:"+token(c["dispatch"])
-    page = host.call("orchestration","inbox","--terminal",target,"--limit","50","--full")
-    messages = page["messages"]
-    require(not page.get("hasMore") and not page.get("truncated") and
-            page["count"] == len(messages) < 50 and all(
-                m["to_handle"]==target and m["run_id"]==c["run"] and m["read"] in (0,1)
-                for m in messages), "上行收件箱身份或完整性不明")
-    return [m for m in messages if not m["read"]]
+    target = "dispatch:" + token(c["dispatch"])
+    previous = []
+    for limit in (50, 100, 200, 400, 800, 1001):
+        messages = _complete(host.call("orchestration", "inbox", "--terminal", target,
+                                       "--limit", str(limit), "--full"))
+        require(len(messages) <= limit and all(
+            m["to_handle"] == target and m["run_id"] == c["run"]
+            and type(m["read"]) is int and m["read"] in (0, 1)
+            for m in messages), "上行收件箱身份或完整性不明")
+        if previous or len(messages) == limit:
+            # Other mailboxes interleave. Sequence numbers decrease, not by one.
+            prefix = [(token(m["id"]), m.get("sequence"), m["read"]) for m in messages]
+            require(all(type(seq) is int for _, seq, _ in prefix)
+                    and all(a[1] > b[1] for a, b in zip(prefix, prefix[1:]))
+                    and prefix[:len(previous)] == previous,
+                    "上行邮箱记录重复、缺失或发生变化，请重新核实")
+            previous = prefix
+        if len(messages) == limit:
+            continue
+        unread = [m for m in messages if not m["read"]]
+        if previous:
+            peek = host.call("orchestration", "check", "--terminal", target, "--peek", "--full")
+            items = _complete(peek)
+            require(peek.get("runId", c["run"]) == c["run"]
+                    and peek.get("dispatchId", c["dispatch"]) == c["dispatch"]
+                    and all(m["run_id"] == c["run"] and m["to_handle"] == target for m in items)
+                    and {m["id"] for m in items} == {m["id"] for m in unread},
+                    "上行邮箱未读清单不一致，请先核对并处理")
+        return unread
+    raise Refused("上行邮箱达到 1001 条核验上限，请 Owner 用 lead handover 核对并人工交接，禁止盲目交付")
 
 
 def clear_inbox(host, row):
@@ -83,9 +129,15 @@ def clear_inbox(host, row):
     require(not page.get("hasMore") and not page.get("truncated") and page["messages"] == [],
             "仍有未读原生消息，可能自动追单。请本人 check 并处理后再交付或续单")
     if row.get("reader") and row.get("custody"):
-        require(not mailbox(host,row,run=row["reader"]["id"])["messages"],"下级 Run 仍有未读消息")
-        if page.get("runId")==row["reader"]["id"]:
-            require(not direct_unread(host,row),"上行派发仍有未读消息，请先核对并处理")
+        run, c = row["reader"]["id"], row["custody"]
+        lower = mailbox(host, row, run=run)
+        require(lower["runId"] == run and not _complete(lower), "下级 Run 仍有未读消息")
+        _complete(page)
+        if page.get("runId") == run and not page.get("dispatchId"):
+            require(not direct_unread(host, row), "上行派发仍有未读消息，请先核对并处理")
+        else:
+            require(page.get("runId") == c["run"] and page.get("dispatchId") == c["dispatch"],
+                    "未核实上行派发邮箱")
 
 
 def active(host, row):
@@ -158,7 +210,7 @@ def begin(s, row, host, args):
     if sub not in MAIL | MUTATE and not run and sub not in ("run-current","run-list","run-show") and (
             not row.get("reader") and not row.get("mailPending")):
         return
-    require(not row.get("mailPending"), PENDING)
+    require(not row.get("mailPending"), row.get("mailPending") or PENDING)
     if row.get("reader"):
         require(not row.get("pending"),"管理关系待交接，无法处理下级 Run")
         authorize(s, row, host, run or row["reader"]["id"])
@@ -198,39 +250,206 @@ def begin(s, row, host, args):
             require(not any(x["runtime"]==row["runtime"] and x.get("replyTarget")==c["dispatch"]
                             for x in s["sessions"].values()), "回复在途，请先核对并处理原生信件")
             clear_inbox(host,row)
+    if row.get("checking") or row.get("newRun"):
+        # Commit with gate's busy marker BEFORE the native command. In particular
+        # a plain Worker has no Run reader, but does have a Dispatch generation.
+        row["mailProbe"] = dict(method=sub, identity=_identity(row), run=run,
+                                json="--json" in args or sub != "check",
+                                full="--full" in args or sub != "check")
     if sub in MAIL | MUTATE:
         row["recordReceipt"] = sub
 
 
+def _identity(row):
+    return deepcopy({key: row.get(key) for key in (
+        "id", "runtime", "term", "instance", "cid", "project", "common", "tree", "worktree",
+        "manager", "role", "epoch", "fullEpoch", "reader", "inheritedMail", "custody", "fixed")})
+
+
+def _cache(row):
+    from org_state import store
+    return store() / ("mail-" + token(row["id"]) + ".bin")
+
+
+def _save(row, probe, data):
+    # Private host file only. The registry has the digest, never the message.
+    path = _cache(row)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    probe.update(size=len(data), sha256=hashlib.sha256(data).hexdigest(), received=0)
+    row["mailRecovery"] = probe
+
+
+def _forget(row):
+    if row.pop("mailRecovery", None):
+        _cache(row).unlink(missing_ok=True)
+
+
+def _receipt(row, method, data):
+    try:
+        obj = decode(data)
+        req = obj["result"]["mutation"]["requestId"]
+        if obj.get("_meta",{}).get("runtimeId")==row["runtime"]:
+            row.setdefault("receipts",{})[token(req)] = dict(method=method,scope=context(row))
+    except (KeyError, TypeError, AttributeError, OSError, ValueError, Refused):
+        pass  # Text output is never a receipt or authority.
+
+
+def _created(row, method, data):
+    obj = decode(data)
+    result = obj["result"]
+    require(obj["ok"] is True and obj["_meta"]["runtimeId"] == row["runtime"]
+            and result["mutation"]["replayed"] is False and token(result["mutation"]["requestId"]), STALE)
+    if method == "task-create":
+        task = result["task"]
+        require(task["created_by_terminal_handle"] == row["term"]
+                and task["created_by_process_incarnation"] == row["instance"]
+                and task["created_by_run_generation"] == 1, STALE)
+        return token(task["run_id"])
+    run = result["run"]
+    if method == "worker-start":
+        require(run["created"] is True and run["id"] == result["runId"], STALE)
+    else:
+        require(method == "run-create" and run["coordinator_handle"] == row["term"]
+                and run["consumer_generation"] == 1 and run["legacy"] == 0, STALE)
+    return token(run["id"])
+
+
+def _confirm(row, host, probe, data):
+    require(probe["identity"] == _identity(row) and not row.get("transfer")
+            and row["status"] == "active", STALE)
+    run = current(host, row)
+    if probe["method"] == "check":
+        require((proof(row, run) if run else None) == row.get("reader"), STALE)
+    elif run or probe["rc"] == 0:
+        # Never infer ownership from finding *some* first-generation Run after
+        # a timeout. Match the successful native receipt to this exact binding.
+        require(probe["rc"] == 0 and run and row["role"] != "worker" and not row.get("reader")
+                and run["consumer_generation"] == 1
+                and _created(row, probe["method"], data) == run["id"], STALE)
+        return proof(row, run)
+
+
 def finish(s, row, rc):
-    from org_state import Local
-    row.pop("replyTarget",None)
-    creating = row.pop("newRun",None)
-    checking = row.pop("checking",False)
-    capture = row.pop("recordReceipt",False)
-    if creating or checking:
-        host = Local(row["runtime"],row["project"])
-        run = current(host,row)
-        if creating and run:
-            require(run["consumer_generation"] == 1 and row["role"] != "worker"
-                    and not row.get("mailPending") and not row.get("reader"), STALE)
-            row["reader"] = proof(row,run)
-        if checking:
-            require((proof(row,run) if run else None)==row.get("reader"), STALE)
+    from org_state import verify
+    row.pop("replyTarget", None)
+    row.pop("newRun", None)
+    row.pop("checking", None)
+    capture = row.pop("recordReceipt", None)
+    probe = row.pop("mailProbe", None)
+    path = Path(row["priv"]) / "out" if probe or (capture and rc == 0) else None
+    if probe:
+        probe["rc"] = rc
+        data = None
+        try:
+            data = read(path, 32 * 1024 * 1024)
+            require(len(data) <= WIRE, REVIEW)
+            reader = _confirm(row, verify(row, True), probe, data)
+        except (Refused, OSError, ValueError, TypeError, KeyError, AttributeError,
+                subprocess.SubprocessError) as exc:
+            # protocol.sh withholds the original stdout on any end failure.
+            # Preserve it before that truncation, without marking any mail read.
+            row["mailPending"] = REVIEW
+            row.pop("mailRecovery", None)
+            if data is not None:
+                _save(row, probe, data)
+            raise Refused(REVIEW) from exc
+        if reader:
+            row["reader"] = reader
+        _forget(row)
     if capture and rc == 0:
         try:
-            obj = decode(read(Path(row["priv"])/"out", 524288))
-            req = obj["result"]["mutation"]["requestId"]
-            if obj.get("_meta",{}).get("runtimeId")==row["runtime"]:
-                row.setdefault("receipts",{})[token(req)] = dict(method=capture,scope=context(row))
-        except (KeyError, TypeError, AttributeError, OSError, ValueError, Refused):
-            pass  # Text output is never a receipt or authority.
+            _receipt(row, capture, read(path, WIRE))
+        except (OSError, Refused):
+            pass
+
+
+def reconcile(s, row, host, *args):
+    """Only the original bridge, after verify(row, True). No native check or mutation."""
+    from org_state import commit
+    probe = row.get("mailRecovery")
+    require(probe and not row.get("busy") and not row.get("pending") and not row.get("transfer")
+            and row.get("mailPending") == (None if probe.get("complete") else REVIEW),
+            "无本人待核实的邮箱回执，撤权或交接请由 Owner 核对")
+    require(probe["identity"] == _identity(row), STALE)
+    data = read(_cache(row), probe["size"])
+    require(len(data) == probe["size"] and hashlib.sha256(data).hexdigest() == probe["sha256"],
+            "私有回执不完整，禁止重收或按猜测恢复")
+    if row.get("custody"):
+        active(host, row)
+    if probe.get("complete"):
+        require(probe["method"] == "check" or row.get("reader"), STALE)
+        run = current(host, row)
+        require((proof(row, run) if run else None) == row.get("reader"), STALE)
+        reader = None
+    else:
+        reader = _confirm(row, host, probe, data)
+    require(probe["rc"] == 0, "原命令没有成功回执，请 Owner 核对原请求，禁止重发")
+    if probe["json"]:
+        raw = decode(data)
+        # Concise check --json omits _meta. Treat it like text: present only
+        # after live custody verification, never use it to issue a reader.
+        require(raw.get("ok") is True, STALE)
+        if probe["full"] or "_meta" in raw:
+            require(raw.get("_meta", {}).get("runtimeId") == row["runtime"], STALE)
+        if probe["method"] == "check":
+            result, c, reader_id = raw["result"], row.get("custody"), (row.get("reader") or {}).get("id")
+            if result.get("dispatchId"):
+                require(c and result["dispatchId"] == c["dispatch"] and result["runId"] == c["run"]
+                        and not probe.get("run"), STALE)
+            elif result.get("runId"):
+                require((reader_id and result["runId"] == reader_id) or
+                        (not probe["full"] and c and not probe["run"] and result["runId"] == c["run"]),
+                        STALE)
+            for item in result.get("messages", []):
+                target = item.get("to_handle")
+                if target:
+                    require((c and target == "dispatch:" + c["dispatch"] and item["run_id"] == c["run"])
+                            or (reader_id and target == "run:" + reader_id and item["run_id"] == reader_id)
+                            or target == row["term"], STALE)
+    if len(data) > WIRE:
+        count = (len(data) + CHUNK - 1) // CHUNK
+        value = dict(size=len(data), sha256=probe["sha256"], parts=count,
+                     next="orca team mail-check --part N")
+        if not args:
+            return json.dumps(value).encode() + b"\n"
+        require(len(args) == 2 and args[0] == "--part" and args[1].isascii() and args[1].isdigit(),
+                "请按顺序用 orca team mail-check --part N 取回原回执")
+        part = int(args[1])
+        require(1 <= part <= min(count, probe["received"]+1), "请先取回上一段")
+        part_data = data[CHUNK*(part-1):CHUNK*part]
+        value.update(part=part, base64=base64.b64encode(part_data).decode())
+        output = json.dumps(value).encode() + b"\n"
+        probe["received"] = max(probe["received"], part)
+        if part < count:
+            commit(s)
+            return output
+    else:
+        require(not args, "请直接用 orca team mail-check 取回原回执")
+        output = data
+    if not probe.get("complete"):
+        if reader:
+            row["reader"] = reader
+        _receipt(row, probe["method"], data)
+        row.pop("mailPending")
+        probe.update(complete=True, identity=_identity(row))
+        commit(s)
+    return output
 
 
 def transfer(s, source, target, run_id):
     """Owner-only transfer of a reader. Never transfer a Task or confer a role."""
     from org_state import verify, commit
     a, b = s["sessions"][source],s["sessions"][target]
+    require(a.get("reader") and a.get("mailPending") != REVIEW,
+            "临时收信复核请原会话用 orca team mail-check，不可转交")
     reader = a["reader"]
     require(source != target and a["runtime"] == b["runtime"] and a["common"] == b["common"]
             and a["root"] == b["root"] and reader["id"] == token(run_id)

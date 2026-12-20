@@ -117,8 +117,7 @@ def _mail(s, host, row):
     results = {}
     for scope in scopes:
         page = org_mail.mailbox(host, row, run=scope)
-        require(not page.get("acknowledged") and not page.get("truncated") and not page.get("hasMore")
-                and page["count"] == len(page["messages"]))
+        org_mail._complete(page)
         if not scope and c and run and page.get("runId")==run and not page.get("dispatchId"):
             # Implicit check returned the lower Run twice. Its empty inbox
             # says nothing about pending replies on the upper Dispatch.
@@ -205,7 +204,20 @@ def inspect(s, sid):
         "新容器不继承任命、派发、目录授权或审批豁免。对话编号来自历史观察，恢复前须复核写锁。"]
     if c or children:
         impact.append("上级原生停止可能跨 Run 波及创建链后代。由现任主管逐级核实、先下后上交付并释放，禁止用改职级替代解绑。")
-    if row.get("mailPending"):
+    extra = {}
+    if row.get("continuing"):
+        key = row["continuing"]
+        op = s.get("continuations", {}).get(key, {})
+        manager, _, name = key.partition("/")
+        if op and name and sid in (manager, op.get("worker")):
+            extra["pendingContinuation"] = dict(
+                _fields(op, "request", "state", "phase", "run", "old", "oldTask", "worker", "createdAt"),
+                continuing=key, next="请原主管用 orca team continue-check " + name)
+        else:
+            unknown.append("续单原请求记录不全，请核对原主管、员工及请求号，禁止重发")
+    if row.get("mailPending") == org_mail.REVIEW:
+        impact.append(org_mail.REVIEW)
+    elif row.get("mailPending"):
         impact.append("原生唤醒可能仍在。先由 Owner 核对 transfer-mail，不借用旧读者收信。")
     mode = "manual"
     reason = "先人工核对原生归属、在途动作和写入者。未确认退出不得重复启动。"
@@ -220,7 +232,7 @@ def inspect(s, sid):
                 reason = status + "。请按当前授权人工核对，不自动恢复。"
     elif host and not (operations or starts or unknown):
         mode, reason = "retain", "保留原会话。活动原生员工需换组时先由原主管结清和释放。"
-    return dict(id=sid, identity=_fields(row, "role", "manager", "agent", "status", "project", "worktree",
+    return dict(**extra, id=sid, identity=_fields(row, "role", "manager", "agent", "status", "project", "worktree",
                                          "branch", "term", "native"), operations=operations, starts=starts,
                 upstream=upstream, children=children, reader=_fields(reader or {}, "id", "generation"),
                 tasks=tasks, reviews=reviews, job=_fields(job, "id", "state"), mail=dict(team=team, native=native),

@@ -33,6 +33,16 @@ for line in open('/proc/self/mountinfo', encoding='utf8'):
     if path in known:
         assert path not in table
         assert known[path] in cols[5].split(',')
+        if path.endswith("/.git/config"):
+            # A bind can still be listed after replacement. Prove that the
+            # file actually reached by dev resolves to this read-only mount.
+            assert known[path] == "ro" and os.path.realpath(path) == path
+            with open(path, "rb") as cfg:
+                fd = cfg.fileno()
+                with open("/proc/self/fdinfo/" + str(fd)) as meta:
+                    assert [s.split()[1] for s in meta if s.startswith("mnt_id:")] == [cols[0]]
+                assert os.fstatvfs(fd).f_flag & os.ST_RDONLY
+                assert not os.access(path, os.W_OK)
         table[path] = (cols[2], unescape(cols[3]))
     elif len(sys.argv) == 3 and path == sys.argv[2] + " (deleted)":
         assert "ro" in cols[5].split(',')
@@ -61,7 +71,7 @@ def cid_for(host, term):
     return cid
 
 
-def inspect(host, cid, launch, paths, request=None):
+def inspect(host, cid, launch, paths, request=None, *, leader_source=False):
     name = launch["agent"]
     label = "" if name == "claude" else name
     fields = [cid, "true", "true", "true", "1", launch["terminal"], launch["mode"],
@@ -97,7 +107,12 @@ def inspect(host, cid, launch, paths, request=None):
     # mount. This exception cannot apply to a Worker or a business layer.
     config = host.common / "config"
     skip = []
-    if not request and launch.get("gitConfigIdentity") and str(config) in expected:
+    if not leader_source:
+        src, mode = expected.get(str(config), (None, None))
+        require(src and src != str(config) and mode == "ro"
+                and stat.S_ISREG(config.lstat().st_mode), "员工缺少独立的 Git 配置保护")
+    if leader_source and launch.get("gitConfigIdentity") and str(config) in expected:
+        require(not request and launch["terminal"] == host.handle, "委派来源并非原主管")
         info = config.lstat()
         require(stat.S_ISREG(info.st_mode), "Git 配置文件已变更为链接或特殊文件")
         if [info.st_dev, info.st_ino] != launch["gitConfigIdentity"]:
@@ -112,7 +127,7 @@ def inspect(host, cid, launch, paths, request=None):
         out = docker(host, "exec", "-u", "dev", cid, "/usr/bin/python3", "-ISB", "-X", "utf8",
                      "-c", PROBE, query, *skip)
     except Refused as exc:
-        raise Refused(("员工" if request else "Leader") + " 容器权限或挂载点核验失败") from exc
+        raise Refused(("Leader" if leader_source else "员工") + " 容器权限或挂载点核验失败") from exc
     actual = decode(out.encode())
     require(actual.keys() == paths.keys(), "无法确认目录的有效权限")
     return actual
@@ -155,7 +170,7 @@ class Grant:
         host = self.host
         require(read(host.priv / "cid", 128).decode().strip() == self.cid == cid_for(host, host.handle),
                 "Leader 启动容器已变更")
-        return inspect(host, self.cid, self.launch, self.checks)
+        return inspect(host, self.cid, self.launch, self.checks, leader_source=True)
 
     def serve(self, conn, opts, expected):
         host = self.host

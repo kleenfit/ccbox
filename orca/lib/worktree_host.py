@@ -16,6 +16,13 @@ class Refused(Exception):
     pass
 
 
+class NoEffects(Refused):
+    """Explicit native assertion tied to this invocation. Never sufficient on its own."""
+    def __init__(self, request, rpc, code, data):
+        super().__init__("原生请求明确拒绝，须复核原请求及派发")
+        self.request, self.rpc, self.code, self.data = request, rpc, code, data
+
+
 def require(condition, message="身份或元数据不明确"):
     if not condition:
         raise Refused(message)
@@ -161,13 +168,25 @@ class Host:
                                  cwd=self.project, env=self.env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  timeout=min(12, remaining))
+            if (run.returncode == 1 and args[:2] in (("orchestration","worker-start"),
+                    ("orchestration","task-create")) and args.count("--retry-request") == 1):
+                reply = decode(run.stdout)
+                if reply["ok"] is False and "result" not in reply and reply["_meta"]["runtimeId"] == self.runtime:
+                    error = reply["error"]
+                    detail = error.get("data") if isinstance(error,dict) else None
+                    key = token(args[args.index("--retry-request")+1])
+                    if (isinstance(detail,dict) and detail.get("effectsApplied") is False
+                            and all(detail.get(k,key)==key for k in ("requestId","orchestrationRequestId"))
+                            and not detail.get("effects") and not detail.get("residualResources")):
+                        self.guard()
+                        raise NoEffects(key, token(reply["id"]), token(error["code"]), detail)
             require(run.returncode == 0, "Orca 未确认 " + " ".join(args[:2]))
             data = decode(run.stdout)
             require(data["ok"] is True and data["_meta"]["runtimeId"] == self.runtime,
                     "Orca 运行时变更")
             self.guard()
             return data["result"]
-        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.TimeoutExpired) as exc:
             raise Refused("Orca 查询或回执异常") from exc
 
     def check_terminal(self):

@@ -317,6 +317,8 @@ def gate(s, r, args):
     require((Path(r["priv"])/"lead").is_file() == (r["role"]!="worker"), "任命与权限标记不一致")
     r["busy"] = True
     commit(s)
+    if r.get("newRun"):
+        print("new-run")
 
 
 def full(priv, args):
@@ -373,8 +375,8 @@ def main(mode, *args):
             if mode=="end":
                 try:
                     org_mail.finish(s, r, int(args[0]))
-                except (OSError, Refused, TypeError, KeyError, ValueError, subprocess.SubprocessError):
-                    r["mailPending"] = org_mail.PENDING
+                except (OSError, Refused, TypeError, KeyError, ValueError, AttributeError, subprocess.SubprocessError):
+                    r.setdefault("mailPending", org_mail.PENDING)
                     raise
                 finally:
                     org_stop.end(s,r)
@@ -394,6 +396,9 @@ def main(mode, *args):
                 return
             require(mode=="team")
             org_stop.require_free(r,reviewing=args[:1]==["continue-check"])
+            if args[:1]==["mail-check"]:
+                sys.stdout.buffer.write(org_mail.reconcile(s,r,host,*args[1:]))
+                return
             if args[:1] not in (["me"],["inbox"],["list"],["audit"],["receipt"]):
                 eligible(s,r)
             result = operate(s, r["id"], args)

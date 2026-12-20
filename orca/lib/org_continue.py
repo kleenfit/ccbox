@@ -2,6 +2,7 @@
 Lock order: team registry then non-blocking repository lock, as for independent starts.
 """
 import hashlib
+import json
 import os
 import time
 import uuid
@@ -9,11 +10,13 @@ import uuid
 import grant_dispatch
 import grant_paths
 import org_mail
+import org_review
+import org_stop
 import org_recovery as recovery
 from org_spawn import launch_data
-from org_state import commit, verify
+from org_state import Local, commit, verify
 import worktree_dispatch as dispatches
-from worktree_host import Host, Refused, decode, read, require, token
+from worktree_host import Host, NoEffects, Refused, decode, read, require, token
 
 PENDING = "续单切换未确认，禁止重发。原主管请用 orca team continue-check 原请求名"
 SCOPE = "仅支持同届独立主管在原指定树、原留任 Codex 会话续单，请核实或交接"
@@ -80,7 +83,7 @@ def live(host,a,w,record,grants):
         checks.update(plan["paths"])
     else:
         require(not rec.get("delegated"),RIGHTS)
-    physical=grant_dispatch.inspect(host,a["cid"],leader,checks)
+    physical=grant_dispatch.inspect(host,a["cid"],leader,checks,leader_source=True)
     require(physical==grant_dispatch.inspect(host,w["cid"],worker,checks,record.get("grant")),RIGHTS)
     recovery.match_runtime(host,w)
     require(all(rec[k]==v for k,v in recovery.container(host,w,rec["volume"]).items()),RIGHTS)
@@ -120,7 +123,9 @@ def receipt(op, result, w):
     require(result["requestId"]==op["request"] and result["state"]=="completed"
             and result["method"]=="orchestration.workerStart", PENDING)
     r=result["receipt"]
-    require(r["state"]=="ready" and r["stage"]=="input_accepted" and r["runId"]==op["run"]
+    require(r["state"]=="ready" and (r["stage"]=="input_accepted" or
+            (r["stage"]=="settled" and r["workerOutcome"] in ("succeeded","failed")))
+            and r["runId"]==op["run"]
             and token(r["dispatchId"])!=op["old"] and token(r["taskId"])!=op["oldTask"],PENDING)
     effects=r["effects"]
     require(len(effects)==4 and [(e["kind"],e.get("action"),e.get("id")) for e in effects]==[
@@ -130,16 +135,82 @@ def receipt(op, result, w):
     return r["dispatchId"],r["taskId"]
 
 
+def inventory(local, a, run):
+    """A negative receipt needs independent checks for newly created tasks and dispatches."""
+    rows = org_review.tasks(local,a,run)
+    items = org_stop._inventory(local)
+    scope = sorted((d,t) for d,(rid,t) in items.items() if rid==run)
+    # Another employee may deliver while this request is fenced. A change in
+    # their report is not a new task. Verify the original worker separately.
+    return hashlib.sha256(json.dumps([sorted(rows),scope]).encode()).hexdigest()
+
+
+def identity(r):
+    return {k:r.get(k) for k in ("id","cid","term","instance","runtime","project","common","tree",
+                                 "worktree","branch","device","inode","root","role","agent","creator",
+                                 "managerEpoch","custody","reader","continuedFrom")}
+
+
+def complete(s,a,w,op,state,did,task):
+    for r in (a,w):
+        r.pop("continuing")
+        if did!=op["old"]:
+            r.pop("receipts",None)
+    op.update(state=state,dispatchId=did,taskId=task,confirmedAt=time.time())
+    s["version"]+=1
+    commit(s)
+    return outcome(op)
+
+
 def reconcile(s,a,host,data,key,op):
-    w=employee(s,a,op["old"],key)
-    require((a["epoch"],w["id"],w["epoch"],w["cid"])==
-            (op["actorEpoch"],op["worker"],op["workerEpoch"],op["cid"]),PENDING)
-    local=verify(w,False)
-    org_mail.authorize(s,a,verify(a,True),op["run"])
-    result=host.call("orchestration","request-show","--request",op["request"],"--full")
-    new,task=receipt(op,result,w)
+    w=s["sessions"][op["worker"]]
+    departed=w["status"] in ("lost","closed")
+    require(a.get("continuing")==w.get("continuing")==key and op["actorEpoch"]==a["epoch"]
+            and op["cid"]==w["cid"] and not a.get("busy") and not a.get("pending")
+            and w["tree"] not in data["pending"],PENDING)
+    if "identities" in op:
+        require(op["identities"]==[identity(a),identity(w)],PENDING)
+    if departed:
+        rec=w["recovery"]
+        require("identities" in op and rec["previousManager"]==a["id"]
+                and rec["previousRole"]=="worker" and rec["previousEpoch"]==op["workerEpoch"]
+                and not rec.get("handoff") and not rec.get("resumedBy"),PENDING)
+        local=Local(w["runtime"],w["project"])
+    else:
+        require(employee(s,a,op["old"],key) is w and w["epoch"]==op["workerEpoch"],PENDING)
+        local=verify(w,False)
+    manager=verify(a,True)
+    org_mail.authorize(s,a,manager,op["run"])
     workers=data["workers"]
     old=workers[op["old"]]
+    if "record" in op:
+        require({k:v for k,v in old.items() if k!="successor"}==op["record"],PENDING)
+    prepared=op.get("phase")=="prepared"
+    if not prepared:
+        result=host.call("orchestration","request-show","--request",op["request"],"--full")
+    if prepared or op.get("rejection"):
+        # A missing request is NOT proof. Either our issue barrier was never
+        # crossed or the original invocation explicitly certified no effects.
+        if not prepared:
+            require(op["rejection"]["request"]==result["requestId"]==op["request"]
+                    and result["state"]=="absent" and set(result)<={"requestId","state","interpretation"}
+                    and inventory(manager,a,op["run"])==op["inventory"],PENDING)
+        require(not old.get("successor"),PENDING)
+        info=host.call("orchestration","worker-show","--dispatch",op["old"],"--full")
+        if departed:
+            checked,state=dispatches.observe(host,op["old"],old,info=info,closing=True,op="worker-release")
+            require(state=="succeeded" and info["dispatch"]["status"]=="completed"
+                    and info["terminalResource"]["originDispatchId"]==old.get("origin",op["old"])
+                    and info["terminalResource"]["priorOwnerDispatchIds"]==w.get("continuedFrom",[])
+                    and recovery.evidence(local,w)=="exited",PENDING)
+            op["originalExited"]=True
+        else:
+            require(local.native(w["term"])==w["custody"],PENDING)
+            before(host,a,w,old,info)
+            require(live(host,a,w,old,op["grants"])==op["live"],PENDING)
+        org_mail.authorize(s,a,manager,op["run"])
+        return complete(s,a,w,op,"not-issued" if prepared else "rejected",op["old"],op["oldTask"])
+    new,task=receipt(op,result,w)
     require(old.get("successor") in (None,new) and (new not in workers
             or workers[new].get("continuationId")==op["request"]),PENDING)
     lineage=w.get("continuedFrom",[])+[op["old"]]
@@ -150,31 +221,39 @@ def reconcile(s,a,host,data,key,op):
     info=host.call("orchestration","worker-show","--dispatch",new,"--full")
     d,start=info["dispatch"],info["worker"]["startOptions"]
     require(d["creatorDispatchId"]==((a.get("custody") or {}).get("dispatch"))
-            and d["status"]=="dispatched" and start["terminal"]==w["term"]
+            and start["terminal"]==w["term"]
             and start["launch"]["effective"]["agent"]=="codex"
             and start["setup"]=="not_applicable" and info["terminalResource"]["originDispatchId"]==lineage[0],
             PENDING)
-    checked,state=dispatches.observe(host,new,row,info=info)
-    require(state in ("ready","active") and live(host,a,w,row,op["grants"])==op["live"],PENDING)
+    if departed:
+        checked,state=dispatches.observe(host,new,row,info=info,closing=True)
+    else:
+        checked,state=dispatches.observe(host,new,row,info=info)
+    active=state in ("ready","active") and d["status"]=="dispatched"
+    ended=((state=="succeeded" and d["status"]=="completed") or
+           (state in ("failed","stopped","abandoned") and d["status"] in ("failed","circuit_broken")))
+    require(active or ended,PENDING)
+    if result["receipt"]["stage"]=="settled":
+        require(ended and state==result["receipt"]["workerOutcome"],PENDING)
     custody=dict(w["custody"],dispatch=new,task=task,owner=new)
-    require(local.native(w["term"])==custody,PENDING)
+    if departed:
+        require(ended and checked["released"] and recovery.evidence(local,w)=="exited",PENDING)
+    else:
+        require(live(host,a,w,row,op["grants"])==op["live"]
+                and local.native(w["term"])==custody,PENDING)
+    org_mail.authorize(s,a,manager,op["run"])
     # The registry fence was saved before issuing. If either write is lost,
     # the same request can finish the two-file transition without a launch.
     workers[new]=checked
     old["successor"]=new
     dispatches.persist(host,data)
     w.update(custody=custody, continuedFrom=lineage)
-    for r in (a,w):
-        r.pop("continuing")
-        r.pop("receipts",None)
-    op.update(state="confirmed",dispatchId=new,taskId=task,confirmedAt=time.time())
-    s["version"]+=1
-    commit(s)
-    return outcome(op)
+    return complete(s,a,w,op,"exited" if departed else "confirmed" if active else "settled",new,task)
 
 
 def outcome(op):
     return dict(state=op["state"],requestId=op["request"],runId=op["run"],previous=op["old"],
+                originalExited=op.get("originalExited",False),
                 taskId=op["taskId"],dispatchId=op["dispatchId"],worker=op["worker"])
 
 
@@ -185,7 +264,7 @@ def handle(s,a,args,*,check=False):
         key=a["id"]+"/"+token(args[0])
         op=entries[key]
         require(a["epoch"]==op["actorEpoch"],SCOPE)
-        if op["state"]=="confirmed":
+        if op["state"] in ("confirmed","settled","exited","not-issued","rejected"):
             return outcome(op)
     else:
         name,did,spec,grants=parse(args)
@@ -195,27 +274,40 @@ def handle(s,a,args,*,check=False):
     data=dispatches.registry(host)
     if not check:
         w=employee(s,a,did)
-        org_mail.authorize(s,a,verify(a,True),w["custody"]["run"])
+        manager=verify(a,True)
+        org_mail.authorize(s,a,manager,w["custody"]["run"])
         local=verify(w,True)
         record=data["workers"].get(did)
         require(record and w["tree"] not in data["pending"],SCOPE)
         info=host.call("orchestration","worker-show","--dispatch",did,"--full")
         before(host,a,w,record,info)
+        observed=inventory(manager,a,record["run"])
         pins=live(host,a,w,record,grants)
         org_mail.clear_inbox(local,w)
         op=entries[key]=dict(actorEpoch=a["epoch"],worker=w["id"],workerEpoch=w["epoch"],cid=w["cid"],
                 old=did,oldTask=record["task"],run=record["run"],grants=grants,live=pins,
                 request=str(uuid.uuid4()),digest=hashlib.sha256(spec.encode()).hexdigest(),
+                phase="prepared",inventory=observed,record=dict(record),identities=[identity(a),identity(w)],
                 state="pending",createdAt=time.time())
         a["continuing"]=w["continuing"]=key
         commit(s)
         (host.priv/"issued").touch()
+        # Only a *persisted* prepared phase proves the native call was never attempted.
+        op["phase"]="issuing"
+        commit(s)
         try:
             host.call("orchestration","worker-start","--terminal",w["term"],"--run",op["run"],
                       "--spec",spec,"--retry-request",op["request"],"--full")
+        except NoEffects as exc:
+            detail=exc.data
+            if (exc.request==op["request"] and detail.get("effectsApplied") is False
+                    and detail.get("dispatchId",did)==did and detail.get("taskId",op["oldTask"])==op["oldTask"]
+                    and detail.get("runId",op["run"])==op["run"]):
+                op.update(phase="refused",rejection=dict(request=exc.request,rpc=exc.rpc,code=exc.code))
+                commit(s)
         except Refused:
             pass  # Lost receipt: read the original request; never issue another.
     try:
         return reconcile(s,a,host,data,key,op)
-    except (OSError,KeyError,Refused,TypeError,ValueError) as exc:
+    except (OSError,KeyError,Refused,TypeError,ValueError,AttributeError,IndexError) as exc:
         raise Refused(PENDING+" "+key.split("/",1)[1]+"。"+str(exc)) from exc

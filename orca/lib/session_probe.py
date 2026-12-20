@@ -87,6 +87,8 @@ def executable(pid):
     check(exe.is_relative_to(LOCAL) and exe.resolve(strict=True) == exe
           and info.st_uid == ROOT and not info.st_mode & 0o022 and stat.S_ISREG(info.st_mode)
           and os.path.samestat(info, (pid / "exe").stat()))
+    if exe == LOCAL / "lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe":
+        return "claude"
     return exe.name
 
 def processes():

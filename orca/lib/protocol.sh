@@ -134,8 +134,17 @@ handle() {   # 处理一行请求
 }
 
 handle_native() {
-  local id="$1" n="$2" deferred=""
+  local id="$1" n="$2" deferred="" flag full=""
   policy
+  # Only a host-issued marker can request a complete first-Run receipt.
+  # Keep ordinary check output unchanged, including text mode.
+  if [ -n "${GATED:-}" ] && [ -z "$DENY" ] && [ "$(cat "$PRIV/out")" = new-run ]; then
+    if [ -z "$WT_JSON" ]; then FINAL+=(--json); WT_JSON=1; fi
+    for flag in "${FINAL[@]}"; do
+      if [ "$flag" = --full ]; then full=1; fi
+    done
+    if [ -z "$full" ]; then FINAL+=(--full); fi
+  fi
   if [ -z "$DENY" ] && [ -n "$OWN_SUB" ]; then
     own_check "$OWN_DISPATCH" || DENY="$OWN_WHY"
     if [ -z "$DENY" ] && [ -n "$WT_RUN" ] && [ "$WT_RUN" != "$OWN_RUN" ]; then

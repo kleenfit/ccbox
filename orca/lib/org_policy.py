@@ -287,6 +287,7 @@ def depart(state, target, status, actor=None):
     before = _snapshot(row)
     if row["status"] == "active" and "recovery" in row:
         row["recovery"].update(previousManager=row.get("manager"), previousRole=row["role"],
+                               previousEpoch=row["epoch"],
                                endedAt=time.time(), handoff=bool(row.get("pending")))
     if row.get("reader"):
         row["mailPending"] = "旧 Run 读者已离线，请 Owner 复核接任"

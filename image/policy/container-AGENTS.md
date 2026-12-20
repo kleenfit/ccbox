@@ -26,6 +26,7 @@
   - 任何情况下都不要运行 `git worktree prune`：宿主机上有些 worktree 在容器里看不到，会被当成已经不存在而清掉记录。
 - **Orca**：容器里如果有 `orca` 命令，说明这个会话是从 Orca 启动的。它只是个转发器，命令交给宿主机核对后才执行，平时能用的只有 worker 的这几条：
   - `orca orchestration send`（汇报，例如 `--type worker_done --subject 完成 --body "已提交测试" --task-id "$TASK" --dispatch-id "$DISPATCH" --outcome succeeded`）、`check`（收信）、`reply`、`ask`（向派活的 agent 提问）、`brief`、`request-show`、`task-update --note`（记进度）。交付前用 `check` 阅读并处理本单未读消息，核对 `team me`、`brief` 中的当前编号。每单只交付一次。
+  - 收信或首次创建 Run 后若桥提示复核，用同一会话执行 `orca team mail-check` 取回原结果。若提示分段，依序取回和核对全部分段。不能重复签收、重发任务或把旧任命当作当前权限。
   - 你发的信只会到派活给你的那个 agent（coordinator）；`--to`、`--from` 会被去掉。
   - 不能用 `--wait`、`--resume`：发完就结束这一轮，有回信时 Orca 会叫醒你，到时再运行 `orca orchestration check`。
   - 多行的、或者以 `-` 开头的正文，写进文件再用 `--body-file <文件>` 传（最大 256 KB）；更长的结果放在项目里的文件里，正文只写路径。
@@ -38,8 +39,8 @@
     - 派活：`orca orchestration worker-start --spec "<任务>" --agent <名字> --worktree new-child --name <名字>`（`--agent` 写 Orca 里的名字：claude、codex、antigravity、cursor；能派给哪几个由用户定，被拒绝说明那个不在名单里）；想让它在你自己的工作区里干就用 `--worktree current`。派完就结束这一轮，不要等、不要轮询：worker 汇报时 Orca 会叫醒你，到时运行 `orca orchestration check`。
     - `--model` 原样交给对方的 CLI。同一个名字怎么解析（上下文长度、推理档位、Fast 模式）由那个 CLI 决定，要特定档位就写它的完整名字；用户没指定就不写，用默认。
     - 固定团队日常派工优先用原生 `worker-start`。Director 可直接派员工，也可将本人原派发且仍在职的员工用 `orca team appoint 员工会话ID leader 本人会话ID` 提为 Leader。Leader 先用 `orca orchestration run-create --objective "下级任务"` 建自己的 Run，处理下级交付并逐一释放，再按原上行编号汇总。不要为原生单另开独立任务。
-    - 需验收时在交付及创建下游前执行 `orca team review open 源任务ID`。下游只依赖返回的审核任务。交付后、释放前用 `orca team review return 审核任务ID 派发ID "原因"` 退回或用 `orca team review approve 审核任务ID 最新派发ID` 放行。回执不明先用 `orca team review show 源任务ID`。
-    - 已有树的 Codex 留任成功交付后，原主管可用 `orca team continue --dispatch 原派发ID --request 唯一名 --spec "下一单"`，逐项重授原 -w 和 -r。只接受同一会话、进程、目录和启动条件。结果不明用 `orca team continue-check 唯一名`。不得重派、换终端或使用旧编号。权限缩小须先交接并释放旧容器。
+    - 需验收时，首派和补做均加 `--keep-open`。在交付及创建下游前执行 `orca team review open 源任务ID`。下游只依赖返回的审核任务。交付后、释放前用 `orca team review return 审核任务ID 派发ID "原因"` 退回或用 `orca team review approve 审核任务ID 最新派发ID` 放行。回执不明先用 `orca team review show 源任务ID`，创建未决用 `orca team review recover 源任务ID` 核对原请求。员工退出不能替代验收。
+    - 已有树的 Codex 留任成功交付后，原主管可用 `orca team continue --dispatch 原派发ID --request 唯一名 --spec "下一单"`，逐项重授原 -w 和 -r。只接受同一会话、进程、目录和启动条件。结果不明用 `orca team continue-check 唯一名`。只有 `confirmed` 代表已确认活动新单。`not-issued`、`rejected` 保留原单，`settled`、`exited` 要核实新单结果。未确认不得重派、换终端或使用旧编号。权限缩小须先交接并释放旧容器。
     - 需要留任时首单加 `--keep-open`。无后续任务时从最下级开始，活动中的用 `worker-stop`，已交付留任的用 `worker-release`，均带 `--dispatch 最新编号`。遇到待交接、旧邮箱提示或回执不明先停手，由 Owner 核对原记录。
     - 回收结果要同时核实原终端、原容器和下级。仅有退出码、alreadySettled 或 processAction=none 无法证明已安全回收。
     - 需要额外目录时，在 `worker-start` 加 `-r` / `--ro` 只读或 `-w` / `--rw` 读写，三种派工方式均可重复指定。每项跟一个已有业务目录的绝对物理路径，可选工作目录或其他已挂载目录下的子目录。只授予必要范围，只读不能升级。主仓根目录派工可加 `-w "$(pwd -P)/runs"`，并在任务中说明输出位置。
