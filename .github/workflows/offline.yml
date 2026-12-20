@@ -1,0 +1,35 @@
+name: Offline checks
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Offline suite on ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 35
+    steps:
+      - name: Read this checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Run portable checks with the runner Python
+        run: python3 -IB tools/maint.py portable
+      - name: Verify macOS installation plan and offline fixtures
+        if: runner.os == 'macOS'
+        run: |
+          ./ccbox --help
+          python3 -IB tools/install.py --dry-run
+          python3 -IB tools/maint.py check
