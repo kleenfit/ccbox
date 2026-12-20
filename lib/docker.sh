@@ -32,7 +32,12 @@ ensure_ready() {   # 确认镜像、网络、配置卷都在
     # 旧镜像里只有 Claude Code。镜像自己用 ccbox.agents 标签写着装了哪些 agent
     case " $(docker image inspect -f '{{index .Config.Labels "ccbox.agents"}}' "$IMAGE" 2>/dev/null) " in
       *" $AGENT "*) ;;
-      *) die "镜像 ${IMAGE} 里还没有 ${AGENT}，先运行：ccbox build" ;;
+      *)
+        case "$AGENT" in
+          agy) die "镜像未包含 agy。独立核验安装器后，构建时传 --build-arg AGY_INSTALLER_SHA256=已审核摘要。见 docs/operations.md" ;;
+          cursor) die "镜像未包含 cursor。独立核验安装器后，构建时传 --build-arg CURSOR_INSTALLER_SHA256=已审核摘要。见 docs/operations.md" ;;
+          *) die "镜像 ${IMAGE} 里还没有 ${AGENT}，先运行：ccbox build" ;;
+        esac ;;
     esac
   fi
   ensure_network

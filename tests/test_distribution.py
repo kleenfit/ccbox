@@ -1,4 +1,5 @@
 """Standalone installation, project boundaries and distribution requirements."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -154,6 +155,106 @@ class Distribution(unittest.TestCase):
                 r = subprocess.run([sys.executable, "-IB", "-c", cmd[0], ver],
                                    input=line.encode(), timeout=5)
                 self.assertEqual(r.returncode == 0, valid)
+
+    def test_only_selected_client_may_reach_download(self):
+        docker = (ROOT / "Dockerfile").read_text().replace("\\\n", " ")
+        self.assertRegex(docker, r"(?m)^# syntax=docker/dockerfile:1" + r"@sha256:[0-9a-f]{64}$")
+        self.assertRegex(docker, r"(?m)^ARG NODE_IMAGE=node:24-trixie-slim" + r"@sha256:[0-9a-f]{64}$")
+        label = next(line for line in docker.splitlines() if line.startswith("LABEL ccbox.agents="))
+        for choice in ((), ("AGY",), ("CURSOR",), ("AGY", "CURSOR")):
+            env = {i + "_INSTALLER_SHA256": "a" * 64 for i in choice}
+            env["PATH"] = "/usr/bin:/bin"
+            expected = " ".join(["claude", "codex", *(i.lower() for i in choice)])
+            self.assertEqual(label, 'LABEL ccbox.agents="claude codex${AGY_INSTALLER_SHA256:+ agy}'
+                                    '${CURSOR_INSTALLER_SHA256:+ cursor}"')
+            args = label.partition("=")[2]
+            self.assertEqual(subprocess.check_output(["/bin/sh", "-c", "printf '%s' " + args],
+                                                    env=env, text=True, timeout=5), expected)
+            for client in ("AGY", "CURSOR"):
+                key = client + "_INSTALLER_SHA256"
+                body = docker.split("\nARG " + key + "\n", 1)[1].split("\n\n", 1)[0]
+                before = body.split("\nRUN ", 1)[1].split("&& curl ", 1)[0]
+                self.assertIn('if [ "${' + key + '+x}" != x ]; then exit 0; fi;', before)
+                self.assertNotIn("curl", before)
+                self.assertNotIn("bash", before)
+                self.assertLess(before.index("exit 0"), before.index("mkdir"))
+                # Evaluate only the shell gate. Never download a script or write to a system path.
+                local = before.replace("mkdir -p /tmp/" + client.lower() + "-home", ":")
+                self.assertNotIn("/tmp", local)
+                gate = ["/bin/sh", "-c", local + "&& echo selected"]
+                outcome = subprocess.run(gate, env=env, timeout=5, capture_output=True, check=True)
+                self.assertEqual(outcome.stdout, b"selected\n" if client in choice else b"")
+                for invalid in ("", "a" * 63, "F" * 64, "\n" + "f" * 63):
+                    bad = subprocess.run(gate, env=dict(env, **{key: invalid}), timeout=5, capture_output=True)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertFalse(bad.stdout)
+
+    def test_missing_client_fails_before_creating_network_or_profile(self):
+        project = self.case / "empty"
+        project.mkdir()
+        stub = self.case / "docker"
+        stub.write_text("""#!/bin/sh
+case "$*" in
+  info|"image inspect local:test") exit 0 ;;
+  "image inspect -f "*) echo "claude codex" ;;
+  *) echo "$1" >> "$HOME/unexpected"; exit 99 ;;
+esac
+""")
+        stub.chmod(0o700)
+        env = host_env(dict(HOME=str(self.home), PATH=str(self.case) + ":/usr/bin:/bin",
+                            TMPDIR=str(self.home), GIT_CONFIG_NOSYSTEM="1", CCBOX_ORCA="0",
+                            CCBOX_IMAGE="local:test", GIT_CEILING_DIRECTORIES=str(self.case)))
+        for agent, key in (("agy", "AGY"), ("cursor", "CURSOR")):
+            result = subprocess.run([ROOT / "ccbox", "--isolated", "--agent", agent, "--", "--version"],
+                                    cwd=project, env=env, stdin=subprocess.DEVNULL,
+                                    timeout=20, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn((key + "_INSTALLER_SHA256").encode(), result.stderr)
+            self.assertNotIn(b"login", result.stdout)
+            self.assertFalse((self.home / "unexpected").exists())
+
+    def test_bare_or_invalid_installer_build_arguments(self):
+        env = dict(HOME=str(self.home), PATH="/usr/bin:/bin", CCBOX_IMAGE="local:test",
+                   CCBOX_ORCA="0", CCBOX_DRYRUN="1", TMPDIR=str(self.home))
+        def build(*args):
+            return subprocess.run([ROOT / "ccbox", "build", "--", *args], env=env,
+                                  stdin=subprocess.DEVNULL, timeout=10, capture_output=True)
+        base = build()
+        self.assertEqual(base.returncode, 0)
+        self.assertNotIn(b"INSTALLER_SHA256", base.stdout)
+        for client in ("AGY", "CURSOR"):
+            key = client + "_INSTALLER_SHA256"
+            for value in (key, key + "=", key + "=abc", key + "=" + "A" * 64):
+                for argv in (("--build-arg", value), ("--build-arg=" + value,)):
+                    bad = build(*argv)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn(key.encode(), bad.stderr)
+                    self.assertNotIn(b"docker build", bad.stdout)
+            verified = key + "=" + "a" * 64
+            for argv in (("--build-arg", verified), ("--build-arg=" + verified,)):
+                good = build(*argv)
+                self.assertEqual(good.returncode, 0)
+                self.assertIn(verified.encode(), good.stdout)
+
+    def test_wrong_installer_bytes_never_pass_the_execution_gate(self):
+        docker = (ROOT / "Dockerfile").read_text().replace("\\\n", " ")
+        for client in ("AGY", "CURSOR"):
+            key = client + "_INSTALLER_SHA256"
+            name = "/tmp/" + client.lower() + "-install.sh"
+            section = docker.split("\nARG " + key + "\n", 1)[1].split("\n\n", 1)[0]
+            check = section.split(" -o " + name + " ", 1)[1].split("&& HOME=", 1)[0].strip()
+            self.assertEqual(check, "&& printf '%s  %s\\n' \"$" + key + "\" " + name + " | sha256sum -c -")
+            # macOS ships shasum. Check synthetic data only, without running any installer.
+            command = check.removeprefix("&& ").replace(name, "sample").replace(
+                "sha256sum", "/usr/bin/shasum -a 256") + " && printf allowed"
+            known = b"fixture-approved\n"
+            env = {key: hashlib.sha256(known).hexdigest(), "PATH": "/usr/bin:/bin", "HOME": str(self.home)}
+            for data in (known, b"fixture-changed\n"):
+                (self.case / "sample").write_bytes(data)
+                p = subprocess.run(["/bin/sh", "-c", command], cwd=self.case, env=env, timeout=10,
+                                   stdin=subprocess.DEVNULL, capture_output=True)
+                self.assertEqual(p.returncode == 0, data == known)
+                self.assertEqual(p.stdout.endswith(b"allowed"), data == known)
 
 
 if __name__ == "__main__":

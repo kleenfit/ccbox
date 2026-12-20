@@ -25,13 +25,34 @@ python3 -IB tools/maint.py check
 SOURCE_DIR="$(pwd -P)"
 cd "${PROJECT:?请先指定独立空目录}"
 CCBOX_ORCA=0 CCBOX_DRYRUN=1 "$SOURCE_DIR/ccbox" --agent codex -- --help
+cd "$SOURCE_DIR"
 ```
 
 核对计划中的目录、只读标记、单一客户端配置卷和网络策略。真实运行默认可写当前项目，客户端可能自动信任项目、跳过逐次审批并把登录信息保存在卷内。允许的网络仍可传出内容。仅用无敏感信息的样例开始。详见[安全边界](SECURITY.md)。
 
+## 首次构建与免登录检查
+
+仅在全新的本地 Docker 环境中操作。先按[宿主操作](docs/operations.md)核对依赖、构建清单和资源重名。默认桥为 `ccbox-net`，改镜像名仍可能共用网络和配置。已有业务时请另用隔离环境。从含 `ccbox` 的源码目录开始，保持以下变量在同一终端生效，将 `PROJECT` 设为源码之外的独立空目录。
+
+```sh
+export CCBOX="$(pwd -P)/ccbox" CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review
+"$CCBOX" build
+docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
+cd "${PROJECT:?先指定独立空目录}"
+CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
+"$CCBOX" --isolated --agent codex -- --version
+"$CCBOX" --isolated --agent claude -- --version
+"$CCBOX" --isolated --agent codex -- --help
+"$CCBOX" --isolated --agent claude -- --help
+```
+
+默认安装 Claude Code 和 Codex CLI，预期标签为 `claude codex`，无需另外两个安装器的摘要。构建需联网，首次下载量较大。按 Docker 可用资源设置 `CCBOX_CPUS` 和 `CCBOX_MEMORY`。版本和帮助检查无需登录或发送任务，会生成专属配置卷和信任设置。可再运行 `"$CCBOX" shell --isolated --agent codex`，用 `id -u` 确认用户为 1000，用 `pwd` 核实项目，输入 `exit` 退出。
+
+Antigravity 与 Cursor 可分别添加，也可同时添加。在新镜像名下使用 `build --`，按需传入 `--build-arg AGY_INSTALLER_SHA256=已审核值` 或 `--build-arg CURSOR_INSTALLER_SHA256=已审核值`。值必须是 64 位小写十六进制。请独立核对厂商来源、签名、重定向、脚本及下游载荷。不能把首次下载计算的值当作信任依据。缺少可信材料就省略相应参数。摘要错误会在执行脚本前中止，版本不符也会使构建失败。命令示例见[可选客户端说明](docs/operations.md)。
+
 ## 从预演到使用
 
-在源码目录执行 `python3 -IB tools/install.py --apply` 可新建 `~/.local/bin/ccbox` 链接。保留源码并自行核实 PATH。真实运行面向 Apple 芯片 Mac 和支持 Linux 容器的 Docker Desktop。须先独立核对依赖、安装脚本摘要和供应商授权，再按[构建与登录说明](docs/operations.md)操作。此候选未验证联网构建与登录。Windows、Linux 宿主启动、Intel Mac 和其他 Docker 后端均未验证。
+在源码目录执行 `python3 -IB tools/install.py --apply` 可新建 `~/.local/bin/ccbox` 链接。保留源码并自行核实 PATH。真实运行面向 Apple 芯片 Mac 和支持 Linux 容器的 Docker Desktop。按[构建与登录说明](docs/operations.md)独立核对依赖和授权。登录、推理和可选安装器需另行验证。Windows、Linux 宿主启动、Intel Mac 和其他 Docker 后端均未验证。
 
 | 客户端 | 首次登录 | 在获准的项目启动 |
 | --- | --- | --- |

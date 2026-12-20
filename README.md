@@ -30,6 +30,7 @@ To preview a container, choose a separate, empty directory at a safe physical pa
 SOURCE_DIR="$(pwd -P)"
 cd "${PROJECT:?choose an existing scratch directory}"
 CCBOX_ORCA=0 CCBOX_DRYRUN=1 "$SOURCE_DIR/ccbox" --agent codex -- --help
+cd "$SOURCE_DIR"
 ```
 
 Inspect the printed `docker run` arguments for a single client profile, the intended project and the absence of a host socket. A preview cannot prove the running container's mounts or network policy. Do not post raw previews.
@@ -40,9 +41,23 @@ Inspect the printed `docker run` arguments for a single client profile, the inte
 | --- | --- | --- |
 | Portable subset | POSIX, Bash at `/bin/bash` and Python 3.11+ | Syntax and six offline suites using synthetic data |
 | Host installer, launcher and full checks | macOS, Bash 3.2+, Command Line Tools with `/usr/bin/git` and `/usr/bin/python3` 3.9+, separate Python 3.11+, sandbox-exec, lsof and mount | Protected local account, Git worktrees, mock clients and bridge, loopback lifecycle checks |
-| Real clients | macOS on Apple silicon, Docker Desktop with Linux containers, BuildKit, shared project paths and authorized vendor accounts | Linux image and four CLIs. The candidate requires reviewed installer hashes and a separate live validation |
+| Real clients | macOS on Apple silicon, Docker Desktop with Linux containers, BuildKit, shared project paths and authorized vendor accounts | Claude and Codex by default, two optional clients with individual trust checks. |
 | Optional teams | Local Orca with compatible CLI, terminal integration and native orchestration | Role and dispatch controls. No remote runtime or direct socket passthrough |
 | Other hosts | Linux can try the portable subset | Intel Mac, Windows, Linux host launching and alternate Docker backends are unverified |
+
+## First local build
+
+Start in the source directory containing `ccbox`. On a fresh Docker engine, first follow [the prerequisite and name checks](docs/operations.md). Keep the launcher path and image selection in the same shell. Use a new, empty project outside this directory and set `PROJECT` to its physical path.
+
+```sh
+export CCBOX="$(pwd -P)/ccbox" CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review
+"$CCBOX" build
+cd "${PROJECT:?choose an empty project}"
+"$CCBOX" --isolated --agent codex -- --version
+"$CCBOX" --isolated --agent claude -- --help
+```
+
+The default build includes Claude and Codex. It needs no vendor installer hash for either of them. Antigravity and Cursor are independent options. Each needs its own pre-reviewed installer digest. A missing optional client is reported before its profile is created. The build needs network access. These checks need no login or model request. They can create Docker resources and project trust records. Stop if the engine or profiles are shared.
 
 ## Install deliberately
 

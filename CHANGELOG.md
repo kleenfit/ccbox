@@ -22,4 +22,4 @@ This is a reconstructed sequence for review. Each entry groups changes up to a d
 
 ## Candidate-only work
 
-The final three steps restrict build inputs, add a fresh-install plan and offline harness, then provide bilingual entry points and a read-only CI workflow. The CLI comparison uses a reviewed version of stage 1. The two-writer regression reconstructs stage 12 modules from checked fixture bytes. Both work without a Git directory. See [validation](CONTRIBUTING.md) and [distribution status](THIRD_PARTY.md).
+The first three review steps restrict build inputs, add offline checks and document setup. The installation update pins the base and frontend, makes both vendor installers independent opt-ins and reports the clients actually installed. The CLI comparison uses a reviewed version of stage 1. The two-writer regression reconstructs stage 12 modules from checked fixture bytes. Both work without a Git directory. See [validation](CONTRIBUTING.md) and [distribution status](THIRD_PARTY.md).

@@ -1,7 +1,7 @@
-# syntax=docker/dockerfile:1
-# ccbox 镜像：在容器里跑 Claude Code，以及 Codex CLI、Antigravity CLI、Cursor CLI（Mac，Apple 芯片）
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# ccbox 镜像：在容器里跑 Claude Code 和 Codex CLI，可选 Antigravity CLI、Cursor CLI（Mac，Apple 芯片）
 # 构建命令为 ccbox build，构建上下文仅包含 .dockerignore 明确列出的镜像输入。
-ARG NODE_IMAGE=node:24-trixie-slim
+ARG NODE_IMAGE=node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6
 FROM $NODE_IMAGE
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -74,7 +74,9 @@ RUN npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" \
 #     放在几个 agent 的最后：它失败时（比如下载地址连不上）前面的层都还在缓存里，再 build 一次很快。
 ARG AGY_INSTALLER_SHA256
 ARG AGY_VERSION=1.5.30
-RUN mkdir -p /tmp/agy-home \
+# 不传校验值时省略此客户端。显式传空值、错值或校验失败必须中止。
+RUN if [ "${AGY_INSTALLER_SHA256+x}" != x ]; then exit 0; fi; \
+    mkdir -p /tmp/agy-home \
  && test "${#AGY_INSTALLER_SHA256}" -eq 64 \
  && printf '%s\n' "$AGY_INSTALLER_SHA256" | grep -Eq '^[0-9a-f]{64}$' \
  && curl --proto '=https' --proto-redir '=https' -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
@@ -85,7 +87,8 @@ RUN mkdir -p /tmp/agy-home \
  && mkdir -p /tmp/agy-check \
  && HOME=/tmp/agy-check AGY_CLI_DISABLE_AUTO_UPDATE=true agy --version > /tmp/agy-check/ver \
  && python3 -IB -c 'import re,sys; v=sys.argv[1]; sys.exit(0 if re.fullmatch("[0-9][A-Za-z0-9.+_-]*",v) and v in re.findall(r"(?<![A-Za-z0-9.+_-])v?([0-9][A-Za-z0-9.+_-]*)",sys.stdin.read()) else 1)' "$AGY_VERSION" < /tmp/agy-check/ver \
- && rm -rf /tmp/agy-check
+ && rm -rf /tmp/agy-check \
+ || { echo 'Check AGY_INSTALLER_SHA256 (64 lowercase hex digits), installer and AGY_VERSION. Omit the installer argument to skip agy.' >&2; exit 1; }
 
 # 3d) Cursor CLI（ccbox --agent cursor，命令叫 cursor-agent）。用 Cursor 自己的安装脚本：它按架构下载一整个
 #     目录（自带 Node 运行时、ripgrep，五百多 MB），放在 ~/.local/share/cursor-agent/versions/<版本>/ 下，
@@ -93,7 +96,9 @@ RUN mkdir -p /tmp/agy-home \
 #     /usr/local/bin/cursor-agent 指过去。安装脚本换了目录布局时让构建失败，而不是装出一个跑不起来的东西。
 ARG CURSOR_INSTALLER_SHA256
 ARG CURSOR_VERSION=2026.12.10-bbb5732
-RUN mkdir -p /tmp/cursor-home \
+# 不传校验值时省略此客户端。显式传空值、错值或校验失败必须中止。
+RUN if [ "${CURSOR_INSTALLER_SHA256+x}" != x ]; then exit 0; fi; \
+    mkdir -p /tmp/cursor-home \
  && test "${#CURSOR_INSTALLER_SHA256}" -eq 64 \
  && printf '%s\n' "$CURSOR_INSTALLER_SHA256" | grep -Eq '^[0-9a-f]{64}$' \
  && curl --proto '=https' --proto-redir '=https' -fsSL https://cursor.com/install -o /tmp/cursor-install.sh \
@@ -112,8 +117,9 @@ RUN mkdir -p /tmp/cursor-home \
  && mkdir -p /tmp/cursor-check \
  && HOME=/tmp/cursor-check cursor-agent --version > /tmp/cursor-check/ver \
  && python3 -IB -c 'import re,sys; v=sys.argv[1]; sys.exit(0 if re.fullmatch("[0-9][A-Za-z0-9.+_-]*",v) and v in re.findall(r"(?<![A-Za-z0-9.+_-])v?([0-9][A-Za-z0-9.+_-]*)",sys.stdin.read()) else 1)' "$CURSOR_VERSION" < /tmp/cursor-check/ver \
- && rm -rf /tmp/cursor-check
-LABEL ccbox.agents="claude codex agy cursor"
+ && rm -rf /tmp/cursor-check \
+ || { echo 'Check CURSOR_INSTALLER_SHA256 (64 lowercase hex digits), installer and CURSOR_VERSION. Omit the installer argument to skip cursor.' >&2; exit 1; }
+LABEL ccbox.agents="claude codex${AGY_INSTALLER_SHA256:+ agy}${CURSOR_INSTALLER_SHA256:+ cursor}"
 
 # 4) 普通用户 dev（agent 不用 root 跑）。
 #    各 agent 的配置目录先建好并交给 dev：第一次挂上去的空卷会沿用这里的属主，否则 dev 写不进去。

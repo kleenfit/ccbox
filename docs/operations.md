@@ -10,19 +10,60 @@ From the reviewed source, run `python3 -IB tools/install.py --dry-run`, inspect 
 
 ## Build separately
 
-The following steps require separate online authorization. Inspect `Dockerfile` and `.dockerignore`. Do not put secrets in build arguments, the build context or the image. Select a new local image name and use it throughout. Review the Dockerfile frontend, resolve the Node base for the intended platform to a verified digest, inspect the Debian, Python and npm dependency sets and record versions and integrity data privately. The default Node tag and package indexes move.
+The default build installs Claude Code 2.1.346 and Codex CLI 0.177.4 from versioned npm packages. **Neither needs the Antigravity or Cursor installer.** No login or provider key is needed for the build. Use an authorized connection for Docker Hub, Debian, PyPI and npm. The image also installs document tools and WebKit runtime libraries. Allow time, disk space and memory for a large first download.
 
-The recipe requests Claude Code 2.1.346 and Codex CLI 0.177.4. It checks for Antigravity 1.5.30 and Cursor 2026.12.10-bbb5732 after their installers run. These are review targets. Availability and compatibility still need to be checked. For each vendor installer, verify the publisher and redirects, save a copy without running it, compare with trusted release information, review its payload downloads and verify their signatures or digests independently. Compute `shasum -a 256` on the reviewed script. If the source cannot be authenticated or the payload changes, stop. Never pipe a download into a shell. Enter the reviewed hashes and base reference as local shell variables.
+Open a fresh shell in a clean, reviewed source directory containing `ccbox`. Set `CCBOX` to the absolute launcher below or to your newly installed entry. The launcher defaults to `ccbox:latest`, the `ccbox-net` bridge and shared per-client volumes. A new tag alone does not isolate those resources. On a shared or previously configured Docker engine, stop and arrange a disposable environment. The commands below assume a fresh local engine. Never reuse a production profile for a trial.
 
 ```sh
+export CCBOX="$(pwd -P)/ccbox"
+export CCBOX_ORCA=0
 export CCBOX_IMAGE=ccbox:local-review
-ccbox build -- \
-  --build-arg "NODE_IMAGE=${NODE_IMAGE:?supply the reviewed digest reference}" \
-  --build-arg "AGY_INSTALLER_SHA256=${AGY_HASH:?review the script first}" \
-  --build-arg "CURSOR_INSTALLER_SHA256=${CURSOR_HASH:?review the script first}"
+docker info >/dev/null && docker image ls --filter "reference=$CCBOX_IMAGE"
+docker network ls --filter 'name=^ccbox-net$'
+docker volume ls --filter 'name=^ccbox-'
 ```
 
-This requests a pull and builds for the local platform. Select an unused name. The host will also prepare its Docker network. A changed installer or unexpected version must stop the build. Exact script digests and client versions alone cannot guarantee a reproducible image. Pin package indexes and transitive packages, collect notices and record the final image ID before wider use. Confirm all four client versions, effective mounts, startup user, firewall and guide loading in a separate non-sensitive environment. Do not use a prior image just because its tag looks familiar.
+Stop on any error or name collision. Inspect `Dockerfile` and `.dockerignore`. The context allowlist has 15 image files in addition to the Dockerfile and ignore rules. Do not add credentials, unreviewed files or archives to the context. The recipe pins both the Dockerfile frontend and the Node 24 base by multi-platform digest. Confirm each reference against the official Docker Hub index and the intended Linux platform manifest. Check npm package versions, registry signatures and integrity metadata, including native packages. The Debian and Python indexes and transitive dependencies still move. Do not treat these instructions as a reproducible lockfile.
+
+```sh
+"$CCBOX" build
+docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
+```
+
+The launcher asks Docker to pull the base and prepares the bridge. The label for a default build should read `claude codex`. Keep the verified image ID. Leave the same variables set for each launch. If Docker reports insufficient CPUs or memory, choose limits within the local engine budget, for example `export CCBOX_CPUS=1 CCBOX_MEMORY=2g`.
+
+### Optional clients
+
+Add either client or both **at build time**, using a fresh image tag for each variant. Begin with the two HTTPS locations in the Dockerfile. Verify the publisher, redirects, script bytes and the binaries the script will install. Use signed vendor release data or independently reviewed, authenticated and pinned artifacts. Stop if those checks are unavailable or if the downstream payload may change without verification. Computing a digest from an unverified download and immediately passing it back defeats the check. Do not pipe a download to a shell. No installer hash, binary, license or subscription is supplied.
+
+After independent review, set `AGY_HASH` or `CURSOR_HASH` to the approved installer digest. Pass only the argument for the desired client. To install both, pass both arguments in one build. The examples are alternatives, each with its own unused tag.
+
+```sh
+CCBOX_IMAGE=ccbox:local-agy "$CCBOX" build -- \
+  --build-arg "AGY_INSTALLER_SHA256=${AGY_HASH:?supply the reviewed installer digest}"
+```
+
+```sh
+CCBOX_IMAGE=ccbox:local-cursor "$CCBOX" build -- \
+  --build-arg "CURSOR_INSTALLER_SHA256=${CURSOR_HASH:?supply the reviewed installer digest}"
+```
+
+Set `CCBOX_IMAGE` to the chosen tag before inspecting it or starting a client. Empty, implicit or malformed installer arguments are rejected by the launcher. A supplied installer must match the SHA-256 before execution. The build also checks Antigravity 1.5.30 or Cursor 2026.12.10-bbb5732, respectively. The version check happens after execution. A script checksum cannot authenticate a mutable payload. If a check fails, review the relevant source and version or omit that argument. Do not disable verification. Record dependency notices and independently validate the complete image before any wider use.
+
+## Test without signing in
+
+Choose an existing empty, disposable directory at a physical path outside this checkout and set `PROJECT` to that path. Check each printed mount, profile and resource limit before continuing. Use a different project for future real work. Version and help invocations can create credentials directories, client trust records and empty profile volumes even without signing in. Normal launches can reach allowed public services.
+
+```sh
+cd "${PROJECT:?choose an empty project}"
+CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
+"$CCBOX" --isolated --agent codex -- --version
+"$CCBOX" --isolated --agent claude -- --version
+"$CCBOX" --isolated --agent codex -- --help
+"$CCBOX" --isolated --agent claude -- --help
+```
+
+Check the two versions, help output and clean exit. For a shell check, run `"$CCBOX" shell --isolated --agent codex`, verify `id -u` prints `1000` and `pwd` matches the chosen project, then type `exit`. Check that the trial containers have exited. Keep or retire only profiles whose identity and ownership you have confirmed. If a client asks to authenticate during these checks, stop. A successful version check gives no account or model result.
 
 ## Minimal use
 

@@ -1,13 +1,31 @@
 # shellcheck shell=bash
 # ---- 子命令
 cmd_build() {
+  # 可选安装器只接收明确提供的摘要，禁止从宿主环境隐式取值。
+  local item pending="" value
+  for item in "${PASS[@]}"; do
+    if [ -n "$pending" ]; then
+      pending=""
+      value="$item"
+    else
+      case "$item" in
+        --build-arg) pending=1; continue ;;
+        --build-arg=*) value="${item#--build-arg=}" ;;
+        *) continue ;;
+      esac
+    fi
+    case "${value%%=*}" in
+      AGY_INSTALLER_SHA256|CURSOR_INSTALLER_SHA256)
+        [[ "$value" =~ ^(AGY|CURSOR)_INSTALLER_SHA256=[0123456789abcdef]{64}$ ]] ||
+          die "${value%%=*} 需要显式提供独立核验的 64 位小写十六进制摘要，不安装此客户端时请省略该参数" ;;
+    esac
+  done
   need_docker
   say "构建镜像 ${IMAGE}。第一次要下载不少东西，大概十来分钟……"
   docker_ build --pull -t "$IMAGE" --build-arg "CC_CACHEBUST=$(date +%Y%m%d%H%M%S)" "${PASS[@]}" "$CCBOX_DIR"
   ensure_network
-  say "完成。第一次用的话接着运行：ccbox login"
-  say "镜像里的 Claude Code、Codex、agy、Cursor 可能换了新版本。新版本第一次启动常有一次性的提示（更新说明、新选项），"
-  say "bypass 跳不过它们：让它们无人值守地干活之前，先把你用的那几个各自手动开一次（ccbox、ccbox --agent codex、ccbox --agent agy、ccbox --agent cursor），把提示点掉。"
+  say "构建完成。默认包含 Claude Code 和 Codex。agy、Cursor 仅在传入相应安装器的已审核摘要时加入。"
+  say "先核对 ccbox.agents 标签，在空项目里用 --isolated 和 -- --version 检查，再按需登录。"
 }
 
 cmd_login() {

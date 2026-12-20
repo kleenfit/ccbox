@@ -7,7 +7,7 @@ This local review candidate contains project source, a build recipe, synthetic f
 | Docker Desktop, BuildKit, Linux base and system packages | Host and Dockerfile | Confirm supported platform, applicable use terms, package notices, source obligations and platform digests |
 | Node, npm, Python, pip and document tools | Image layers | Record resolved versions, integrity metadata, native libraries, fonts and direct and transitive notices |
 | Claude Code and Codex CLI | Versioned npm inputs | Confirm package provenance, client and service terms, access and redistribution rights separately |
-| Antigravity and Cursor | Vendor installation scripts during a deliberate build | Review script licenses, downloaded binaries, updates, account terms and redistribution restrictions |
+| Antigravity and Cursor | Optional vendor installation scripts, each requiring a separately authenticated digest | Review script licenses, downloaded binaries, updates, account terms and redistribution restrictions |
 | Orca | Optional host application | Obtain separately from an authorized source and verify CLI compatibility |
 | GitHub Actions checkout | Workflow dependency at a full commit | Reconfirm the pinned revision, runner trust and action permissions before enabling CI |
 
