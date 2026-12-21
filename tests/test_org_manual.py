@@ -55,7 +55,7 @@ class Manual(unittest.TestCase):
         self.assertTrue(all(c.args == (100, 0) for c in self.kill.call_args_list))
 
     def test_independent_ui_and_no_writes(self):
-        screen = lead_ui.Screen(lambda: cli.view(self.s), self.fail, self.fail, cli.closeout)
+        screen = lead_ui.Screen(lambda: cli.view(self.s), self.fail, self.fail, cli.closeout, language="zh-CN")
         self.assertIn("独立 Worker", screen.draw(110, 24, False))
 
     def test_normal_exit_separate_despite_other_terminals_keeps_lost_history(self):
@@ -109,7 +109,7 @@ class Manual(unittest.TestCase):
             return [(p, p.read_bytes(), p.stat().st_mtime_ns) for p in self.home.rglob("*") if p.is_file()]
         before = files()
         with patch.object(db, "commit", side_effect=AssertionError("write")):
-            screen = lead_ui.Screen(lambda: cli.view(self.s), self.fail, self.fail, cli.closeout)
+            screen = lead_ui.Screen(lambda: cli.view(self.s), self.fail, self.fail, cli.closeout, language="zh-CN")
             for key in ("C", "H", "\r", "R", "y"):
                 screen.key(key)
             self.assertIn("正常退出", screen.draw(110, 24, False))

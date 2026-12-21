@@ -74,6 +74,7 @@ cmd_interactive() {
   local mode="$1" binary="$2"
   local launch_prefix=()
   set_project
+  if [ -n "${ORCA_TERMINAL_HANDLE:-}" ]; then session_check_workspace; fi
   project_mounts
   need_docker
   ensure_ready

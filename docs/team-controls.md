@@ -1,5 +1,32 @@
 # 主管操作示例 · Manager examples
 
+## 宿主界面 · Host interface
+
+在宿主终端运行 `ccbox lead`。未保存语言或偏好无效时使用 English，不跟随系统语言。按 `S` 进入设置，按 `L` 选择 English 或简体中文，按 `Enter` 单独保存语言，当前页面立即切换，重开后保留。按 `Esc` 放弃修改。切换语言不改职级、Codex 后台或 JSON。权限编辑与语言分别确认。
+
+Run `ccbox lead` in a host terminal. A missing or invalid preference selects English regardless of system locale. Press `S` for settings, `L` to choose English or 简体中文, then `Enter` to save. The screen changes immediately and remembers your selection next time. `Esc` cancels. Save role edits separately. Language has no effect on assignments, Codex isolation or JSON output.
+
+| 快捷键 · Keys | 简体中文 | English |
+| --- | --- | --- |
+| ↑ ↓ / ← → | 选择员工或折叠、展开层级 | Select staff or fold and expand a team |
+| Tab / O / Shift+D | 预选职级或切换 Director 与 OD。OD 可跨项目管理 | Preview a role or switch Director and OD. OD can manage across projects |
+| S / Space / I | 设置页、统一职级、Codex 独立后台 | Settings, shared role, Codex isolation |
+| C / H | 只读收尾、正常退出历史 | Read-only closeout and normal exit history |
+| X / Enter / Y | 异常会话、核对原实例、确认单次恢复 | Recovery, inspect the selected instance, confirm one recovery |
+| R / Q | 刷新并放弃未保存修改、退出 | Refresh and discard edits, quit |
+
+最小尺寸为 48 列、14 行。可用 `ccbox lead --help` 复查。Minimum size is 48 columns by 14 rows. Use `ccbox lead --help` for a reminder.
+
+### 核对会话 · Identifying sessions
+
+员工页按本地 Orca 运行时、终端、PTY 实例和工作树对照宿主登记。按 `R` 手动刷新。受管员工的职级变更仍要由桥复核。**宿主非受管**包含没有匹配登记的本地原生终端，例如直接运行的 Codex。**登记失败**需要匹配的失败记录。旧桥缺少实例证据时显示待核实。**失联**或疑似断链请在 `C` 页核对。以上只读行不接受任命、接管或派工。清单失败或不全时显示未知。没有主管不等于失联。
+
+The staff screen compares the local runtime, terminal, PTY instance and worktree against the host registry. Press `R` to refresh. Managed changes still require host verification. **Host** covers unmatched local terminals such as a standalone Codex. **Registration failed** requires a matching failure record. Older attempts without instance evidence are unverified. Use `C` to investigate lost or disconnected sessions. Read-only rows cannot be appointed, taken over or assigned work. A failed or partial query shows unknown. An independent Worker needs no manager.
+
+在一个工作区内执行 `cd` 不会切换终端所属的 Orca 工作区。若恢复前发现错树，回到提示的原目录，或在目标工作区打开终端，再核对原会话 ID 和配置后使用 `--resume`。桥启动提示只表示正在尝试登记。无须关闭旧会话。重定向时补充说明走标准错误，`ccbox lead list` 仍只返回登记 JSON。
+
+Changing directory with `cd` does not move an Orca terminal. If a worktree mismatch blocks launch, return to the indicated directory or open a terminal in the intended workspace. Verify the original session ID and profile before `--resume`. A starting bridge has not confirmed registration. Leave existing sessions alone. Redirected consoles put advisory details on stderr. `ccbox lead list` still returns registry JSON only.
+
 先用 `orca team me` 和 `orca team list` 核对本人职级、员工完整 SID 及汇报关系。`TREE` 是当前仓库清单返回的已有树完整 ID 或实例 selector。`RUN`、`TASK`、`DISPATCH`、`QUESTION` 和 `APPROVAL` 都取自原生回执。示例按需要选择，不能把不同处理方式串在一起自动执行。以下均为员工容器内命令。宿主专用命令另行标明。
 
 Check your role and the employee's current manager first. Use full session IDs, a verified checkout and the original native IDs. Examples are alternatives. Issue one request at a time and keep the key. Use the same key to check uncertain outcomes.

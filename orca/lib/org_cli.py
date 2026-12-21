@@ -63,6 +63,11 @@ def closeout(sid=None):
                     unknown=[reason + "，范围未知，请保留原对象，使用完整 SID 单独复核"])
 
 
+def console_view(s):
+    import lead_sessions
+    return lead_sessions.overview(s, view(s))
+
+
 def ui():
     import lead_ui
     def access(method, version=None):
@@ -77,6 +82,8 @@ def ui():
             raise ValueError(str(e) if isinstance(e, Refused) else "核验失败，请刷新") from e
 
     def appoint(sid, role, version):
+        if sid.startswith("@orca/"):
+            raise ValueError("未登记的终端只读")
         return access(lambda s: change(s, None, sid, role), version)["pending"] or "任命已更新"
 
     def defaults(data, version):
@@ -86,7 +93,7 @@ def ui():
     def recover(sid, version):
         return access(lambda s: recovery.recover(s,sid),version)["detail"]
 
-    return lead_ui.run(lambda: access(view), appoint, defaults, closeout,
+    return lead_ui.run(lambda: access(console_view), appoint, defaults, closeout,
                        recovery=lambda: access(recovery.inventory), recover=recover)
 
 
@@ -473,6 +480,19 @@ def full(priv, args):
 
 
 def main(mode, *args):
+    if mode == "lead-summary" and not args:
+        from lead_ui import Screen
+        screen = Screen(lambda: observe(console_view), None, None)
+        for line in screen.summary():
+            print(line)
+        return
+    if mode == "check-workspace" and len(args) == 2:
+        from lead_sessions import check_workspace
+        return check_workspace(*args)
+    if mode in ("lead-help", "lead-language") and not args:
+        import lead_text
+        print(lead_text.help_text() if mode == "lead-help" else lead_text.preference())
+        return
     if mode=="observe":
         with locked() as s:
             r = current(s, args[0])
@@ -602,6 +622,10 @@ if __name__ == "__main__":
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
             Refused, RuntimeError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc,(Refused,ValueError)) else "无法核实宿主、会话或操作结果"
+        if sys.argv[1:2] in (["owner"], ["lead-summary"]):
+            import lead_text
+            from lead_ui import clean
+            reason = clean(lead_text.message(reason, lead_text.preference()))
         print("ccbox:",reason, file=sys.stderr)
         if sys.argv[1:2]==["team"] and sys.argv[3:4] in (["start"],["close"]):
             print("先复核 team receipt 或宿主 lead requests 与实际容器，勿盲目重试",file=sys.stderr)

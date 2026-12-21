@@ -88,7 +88,7 @@ class Owner(unittest.TestCase):
                         unknown=["未知"],relations=[])
         def write(*args):
             self.fail("write")
-        screen=lead_ui.Screen(lambda:cli.view(db.initial()),write,write,query)
+        screen=lead_ui.Screen(lambda:cli.view(db.initial()),write,write,query,language="zh-CN")
         for key in ("C","\r","y","R","s","\t"):
             screen.key(key)
         text=screen.draw(108,22,False)

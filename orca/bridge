@@ -209,7 +209,7 @@ while [ "$tries" -lt 300 ]; do
   sleep 1
 done
 [ -n "$connected" ] || { log "连不上容器里的 orca 替身"; exit 1; }
-log "已连上容器 ${CID:0:12}"
+log "容器通道握手完成 ${CID:0:12}，职级尚待核验"
 if [ -n "${CCBOX_TEAM_MANUAL+x}" ]; then : > "$PRIV/team-managed"; fi
 if [ -f "$PRIV/mounts.json" ] && [ -n "$SESSION_RUNTIME" ] && [ -n "$SESSION_TREE" ] &&
    [ -n "$SESSION_MODE" ] && [ -n "${CCBOX_ORCA_COMMON:-}" ]; then
@@ -224,6 +224,9 @@ if [ -f "$PRIV/mounts.json" ] && [ -n "$SESSION_RUNTIME" ] && [ -n "$SESSION_TRE
     [ -f "$PRIV/team-id" ] || { log "独立启动未确认"; exit 1; }
   elif ! team_tool join "$PRIV" "$SESSION_RUNTIME" "$SESSION_INSTANCE" "$SESSION_TREE" "${CCBOX_TEAM_MANUAL:-}"; then
     rm -f "$PRIV/lead"
+    # Negative evidence only. This existing private interlock dies with the
+    # bridge. Never store the CLI response, error text or launch arguments.
+    printf '%s\n' failed "$SESSION_RUNTIME" "$HANDLE" "$SESSION_INSTANCE" "$SESSION_TREE" > "$PRIV/team-managed"
     log "未建立职级身份，阻止未核验的桥请求"
     TEAM=""
   fi

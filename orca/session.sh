@@ -14,6 +14,19 @@ session_labels() {
   esac
 }
 
+session_check_workspace() {
+  local bin
+  [ -z "$DRYRUN" ] && [ "$NET" != strict ] && [ -t 0 ] && [ -t 1 ] || return 0
+  case "${CCBOX_ORCA:-1}" in 0|off|no|false) return 0 ;; esac
+  [ -d "$PROJ/.git" ] || [ -f "$PROJ/.git" ] || return 0
+  bin="$(command -v orca 2>/dev/null || true)"
+  case "$bin" in /*) ;; *) return 0 ;; esac
+  # Check the terminal's worktree before preparing Git pins, grants or Docker.
+  # A match here never substitutes for the bridge's later identity checks.
+  CCBOX_ORCA_BIN="$bin" /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/org_cli.py" \
+    check-workspace "$ORCA_TERMINAL_HANDLE" "$PROJ"
+}
+
 session_prepare() {
   orca_bridge "$1"
   if [ "$1" = run ] && [ -n "$ORCA_TERMINAL_HANDLE" ] && [ -z "$DRYRUN" ]; then
@@ -38,7 +51,7 @@ orca_bridge_stop() {
   [ -n "$ORCA_PRIV" ] && [ -d "$ORCA_PRIV" ] || return 0
   if [ -z "$ORCA_BRIDGE_PID" ]; then
     # 尚未创建桥。成功交接后由桥独占目录，避免抢先清除 CID 和任命。
-    rm -f "$ORCA_PRIV/info" "$ORCA_PRIV/lead" "$ORCA_PRIV/mounts.json" "$ORCA_PRIV/binds"
+    rm -f "$ORCA_PRIV/info" "$ORCA_PRIV/lead" "$ORCA_PRIV/mounts.json" "$ORCA_PRIV/binds" "$ORCA_PRIV/team-managed"
     rmdir "$ORCA_PRIV" 2>/dev/null || true
     return 0
   fi
@@ -151,6 +164,8 @@ orca_bridge() {   # $1 = run / shell。往 ARGS 里加挂载，并在后台启�
     die "独立启动缺少宿主放行程序"
   fi
   ARGS+=(--cidfile "$ORCA_PRIV/cid")
+  # Block legacy numeric appointments before the new bridge can expose its PID.
+  : > "$ORCA_PRIV/team-managed"
   # 这个会话的基本情况，给 ccbox lead 列清单用；--lead 就是启动时直接任命
   printf '%s\n' "$AGENT" "$PROJ" "$ORCA_TERMINAL_HANDLE" "$(date '+%m-%d %H:%M')" > "$ORCA_PRIV/info" 2>/dev/null || true
   if [ -n "$LEAD" ]; then : > "$ORCA_PRIV/lead"; fi
@@ -188,10 +203,7 @@ orca_bridge() {   # $1 = run / shell。往 ARGS 里加挂载，并在后台启�
   ORCA_BRIDGE_PID=$!
   set +m 2>/dev/null || true
   disown "$ORCA_BRIDGE_PID" 2>/dev/null || true
-  if [ -n "$LEAD" ]; then
-    say "这个会话是领导：可以用 orca orchestration 派活，只能派给装在容器里的 ${ORCA_LEAD_AGENTS}"
-  fi
-  say "Orca 桥已接上：容器里可以用 orca orchestration 的 worker 命令（记录在 $logdir/bridge.log）"
+  say "Orca bridge starting. Registration and role not confirmed. Check ccbox lead. / Orca 桥正在启动，登记和职级待核实，请在宿主用 ccbox lead 查看。"
 }
 
 # ---- 让 Orca 认得出终端前台是哪个 agent

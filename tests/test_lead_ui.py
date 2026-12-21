@@ -13,12 +13,14 @@ import sys
 import termios
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_paths import new_fixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orca/lib"))
 import lead_ui as ui
+import lead_text
 
 
 def row(sid, role, name, manager=None, agent="codex", pending=None):
@@ -92,7 +94,7 @@ class Host:
         return "已保存默认值"
 
     def screen(self):
-        return ui.Screen(self.load, self.change, self.defaults)
+        return ui.Screen(self.load, self.change, self.defaults, language="zh-CN")
 
 
 class Navigation(unittest.TestCase):
@@ -236,7 +238,7 @@ class Navigation(unittest.TestCase):
 class Recovery(unittest.TestCase):
     def setUp(self):
         h = self.host = Host()
-        self.screen = ui.Screen(h.load, h.change, h.defaults, recovery=h.recovery, recover=h.recover)
+        self.screen = ui.Screen(h.load, h.change, h.defaults, recovery=h.recovery, recover=h.recover, language="zh-CN")
 
     def press(self, *keys):
         for key in keys:
@@ -310,6 +312,96 @@ class Recovery(unittest.TestCase):
         self.assertFalse(self.host.attempts)
 
 
+class Language(unittest.TestCase):
+    def setUp(self):
+        self.home = new_fixture("language-")
+        env = patch.dict(os.environ, HOME=str(self.home), LANG="zh_CN.UTF-8", LC_ALL="zh_CN.UTF-8")
+        env.start()
+        self.addCleanup(env.stop)
+        self.host = Host()
+
+    def open(self):
+        h = self.host
+        def closeout(sid=None):
+            return dict(unknown=["无宿主登记，现场状态未知"], sessions=[], relations=[])
+        return ui.Screen(h.load, h.change, h.defaults, closeout, recovery=h.recovery, recover=h.recover)
+
+    def press(self, screen, *keys):
+        for key in keys:
+            screen.key(key)
+        frame = screen.draw(48, 14, False)
+        self.assertNotIn("Enlarge", frame)
+        self.assertNotIn("放大终端", frame)
+        for line in frame.splitlines():
+            self.assertLess(sum(map(ui.cells, re.sub(r"\x1b\[[HKJ]", "", line))), 48)
+        return frame
+
+    def test_english_on_chinese_system_switch_cancel_reopen_and_invalid(self):
+        h = self.host
+        before = copy.deepcopy(h.data)
+        screen = self.open()
+        self.assertIn("Staff", self.press(screen))
+        self.assertIn("English", self.press(screen, "S"))
+        self.assertIn("简体中文", self.press(screen, "L"))
+        self.press(screen, "\x1b", "\r")
+        self.assertFalse(list(self.home.iterdir()))
+        self.assertIn("语言已保存", self.press(screen, "L", "\t", "I", "\r"))
+        self.assertIn("当前员工", self.press(self.open()))
+        self.assertIn("宿主管理", lead_text.help_text())
+        path = self.home / ".config/ccbox/team/lead-language.json"
+        self.assertFalse((path.parent / "registry.json").exists())
+        self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        self.assertIn("Language saved", self.press(screen, "l", "\r"))
+        self.assertIn("Staff", self.press(self.open()))
+        self.assertEqual(h.data, before)
+        self.assertFalse(h.changes)
+        for bad in (b"null", b"{}", b'"unknown"', b"\xff", b'"zh"', b"x"*90):
+            path.write_bytes(bad)
+            self.assertEqual("en", self.open().language)
+            self.assertEqual(bad, path.read_bytes())
+        path.unlink()
+        keep = self.home / "keep"
+        keep.write_text('"zh-CN"')
+        path.symlink_to(keep)
+        self.assertEqual("en", self.open().language)
+        with self.assertRaises(ValueError):
+            self.press(screen, "l", "\r")
+        self.assertTrue(path.is_symlink())
+        self.assertEqual('"zh-CN"', keep.read_text())
+
+    def test_english_pages_messages_and_stale_edit(self):
+        screen = self.open()
+        self.assertIn("OD spans projects", self.press(screen, "down", "D"))
+        self.host.data["version"] += 1
+        self.assertIn("Not saved", self.press(screen, "\r"))
+        self.assertIn("Staff", self.press(screen, "r"))
+        self.assertIn("Recovery", self.press(screen, "x"))
+        self.assertIn("Y yes", self.press(screen, "\r"))
+        self.assertIn("Canceled", self.press(screen, "\x1b"))
+        self.assertIn("Registry absent", self.press(screen, "x", "C"))
+        self.assertIn("Normal exits", self.press(screen, "h"))
+        self.host.data["sessions"] = []
+        self.assertIn("No staff", self.press(screen, "c"))
+        self.assertEqual("Review pending. Delivery alone is not acceptance",
+                         screen.notice("审核未结，交付不等于验收"))
+        self.assertIn("Refresh", screen.notice("管理关系已变更，请刷新"))
+        self.assertIn("Enlarge", screen.draw(20, 10, False))
+        self.assertFalse(self.host.changes)
+
+    def test_help_and_json_do_not_depend_on_language(self):
+        path = Path(__file__).resolve().parents[1] / "ccbox"
+        def invoke(*args):
+            return subprocess.check_output([path, "lead", *args], cwd=self.home,
+                env=dict(HOME=str(self.home), TMPDIR=str(self.home), PATH="/usr/bin:/bin",
+                         LANG="zh_CN.UTF-8")).decode()
+        self.assertIn("Host controls", invoke("--help"))
+        before = invoke("list")
+        self.assertFalse(list(self.home.iterdir()))
+        ui.preference(write="zh-CN")
+        self.assertIn("宿主管理", invoke("-h"))
+        self.assertEqual(before, invoke("list"))
+
+
 class RealPTY(unittest.TestCase):
     def start(self, fault="", no_color=False):
         self.master, self.slave = pty.openpty()
@@ -358,6 +450,14 @@ class RealPTY(unittest.TestCase):
         if code == 1:
             self.assertIn(b"mocked host fault", errors)
         self.assertEqual(termios.tcgetattr(self.slave), self.before)
+
+    def test_english_default_and_immediate_switch(self):
+        self.assertIn("Staff", self.start(fault="english"))
+        self.assertIn("English", self.frame(b"S"))
+        self.assertIn("简体中文", self.frame(b"L"))
+        self.assertIn("语言已保存", self.frame(b"\r"))
+        self.assertIn("当前员工", self.frame(b"S"))
+        self.restored()
 
     def test_arrows_red_od_cancel_commit_defaults_and_exit(self):
         screen = self.start()
@@ -456,6 +556,8 @@ class RealPTY(unittest.TestCase):
 if __name__ == "__main__":
     if "--tty" in sys.argv:
         fake = Host(fault=sys.argv[-1])
+        if fake.fault != "english":
+            ui.preference(write="zh-CN")
         sys.exit(ui.run(fake.load, fake.change, fake.defaults, recovery=fake.recovery,
                         recover=fake.recover))
     unittest.main()
