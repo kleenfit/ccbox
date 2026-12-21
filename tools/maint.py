@@ -189,7 +189,9 @@ def run_one(path, env, sandbox=None):
     proc = subprocess.Popen([*cmd, str(path)], cwd=SOURCE, env=env,
                             stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        code = proc.wait(timeout=420)
+        # The large Git inventory fixtures can exceed seven minutes on macOS runners.
+        timeout = 600 if path.name == "test_worktrees.py" else 420
+        code = proc.wait(timeout=timeout)
     except BaseException:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
