@@ -8,6 +8,7 @@ import org_policy
 import org_review
 import org_state as db
 import org_stop as stop
+import terminal_scope
 from worktree_host import NoEffects, require, token
 
 SCOPE = "仅可撤销本届直属在途派发。需 --dispatch、--request、--reason 及 --keep-resources，仍可能留有活进程和挂载"
@@ -95,6 +96,7 @@ def settle(s,a,op):
     for _ in range(2):
         exit_evidence(s,a,w,host,op)
     org_closeout.record(w,"release-check",False,release="released")
+    terminal_scope.forget(a, op["pin"]["binding"])
     w["lastCloseout"].update(abandonRequest=op["wire"],resource=op["pin"]["binding"]["resource"],
                              terminal="exited",container="absent")
     op.update(releasedBy="native-observed",releaseState="released",verifiedAt=time.time())

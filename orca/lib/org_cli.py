@@ -11,6 +11,7 @@ sys.path.append(str(Path(__file__).resolve().parent))
 import org_policy as policy
 import org_mail
 import org_stop
+import terminal_scope
 import org_review
 import org_recovery as recovery
 from org_state import (ROOT, DEFAULTS, SESSION, Local, badge, change, commit, current, join, eligible,
@@ -427,11 +428,31 @@ def gate(s, r, args):
             require(r.get("reader") and (flag("--id") if sub=="task-update" else flag("--task"))
                     in org_review.tasks(host,r,r["reader"]["id"]), "任务不属于当前 Run")
         org_review.guard(s,r,host,args)
+        if sub == "worker-start" and "--help" not in args:
+            require(r["role"] != "worker" and not r.get("launchPeers"), "未核实派工权限或原请求")
+            requested = flag("--worktree")
+            if requested in (None, "current"):
+                # An implicit retry can target a previous child. Never probe a
+                # different tree based on a caller-supplied path or short name.
+                tree = terminal_scope.tree_of(r)
+                if retry and requested is None and info["worker"]["worktreeId"] != r["tree"]:
+                    from worktree_host import Host
+                    key = info["worker"]["worktreeId"]
+                    require(key.startswith(host.repo + "::"))
+                    tree = host.call("worktree", "show", "--worktree", "id:" + key)["worktree"]
+                    require(tree["id"] == key and Host.validate(host, tree) == "manageable")
+                tabs = terminal_scope.inventory(host, tree, "start")
+                terminal_scope.prepare(s, r, host, tree, tabs, current=tree["id"] == r["tree"],
+                                       retry=bool(retry))
+            # Precise placement holds the repository lock and validates its
+            # target in worktree_dispatch.start. A new child has no prior tabs.
     require((Path(r["priv"])/"lead").is_file() == (r["role"]!="worker"), "任命与权限标记不一致")
     r["busy"] = True
     commit(s)
     if r.get("newRun"):
         print("new-run")
+    elif r.get("launchPeers"):
+        print("pin-start")
     if r.get("replyRecipient"):
         print("pinned-reply")
 
@@ -552,8 +573,11 @@ def main(mode, *args):
                 try:
                     org_mail.finish(s, r, int(args[0]))
                 except (OSError, Refused, TypeError, KeyError, ValueError, AttributeError, subprocess.SubprocessError):
+                    r.pop("launchPeers", None)
                     r.setdefault("mailPending", org_mail.PENDING)
                     raise
+                else:
+                    terminal_scope.finish(r, int(args[0]))
                 finally:
                     key=org_stop.end(s,r)
                     r.pop("busy",None)
@@ -561,7 +585,7 @@ def main(mode, *args):
                     if key:
                         observed=org_stop.automatic(s,r,key)
                         print("ccbox: 原请求",key, "已复核退出，原退出码不变" if observed else
-                              "仍待核。请 orca team stop-check "+key+"，禁止重发",file=sys.stderr)
+                              "仍待核。请 orca team stop-check "+key+"，禁止重发。Original request pending. Do not resend.",file=sys.stderr)
                 return
             if mode=="begin":
                 if args[:2] in (["orchestration","worker-stop"],["orchestration","worker-release"],

@@ -179,6 +179,8 @@ _MESSAGES = {
 
 def message(value, language):
     text = str(value)
+    if text.startswith("Terminal ") and "\n终端 " in text:
+        return text.split("\n", 1)[int(language == "zh-CN")]
     if language == "zh-CN" or text.isascii():
         return text
     if text in _MESSAGES:

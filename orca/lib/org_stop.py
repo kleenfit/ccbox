@@ -12,6 +12,7 @@ import subprocess
 import org_fences as fences
 
 import org_review
+import terminal_scope as scope
 from grant_dispatch import cid_for
 from org_mail import authorize
 from org_policy import can_manage
@@ -200,7 +201,7 @@ def _binding(info):
                 runtime=token(t["endpointId"]), tree=clean(t["worktreeId"]))
 
 
-def _effects(host, info, b):
+def _effects(host, info, b, *, phase="view"):
     """The terminal resource follows the current owner; bindings use the origin."""
     chain = b["prior"] + [b["dispatch"]]
     for i, did in enumerate(chain):
@@ -224,6 +225,8 @@ def _effects(host, info, b):
                 if "hostScope" in e:
                     local_scope(e)
                 if e["kind"] == "terminal":
+                    if e["id"] != b["term"] or e["role"] != "agent":
+                        scope.block(phase, "bound", e["id"])
                     agents.append((e["id"], e["role"], e["action"]))
                 elif e["kind"] == "setup":
                     require(e["action"] == "not_applicable" or
@@ -235,37 +238,11 @@ def _effects(host, info, b):
                     or (items is w["residualResources"] and not agents), "存在其他关联终端，拒绝回收")
 
 
-def _terminals(s, host, target, *, live, settlement=False):
-    """No binding inventory in Orca. Reject unexplained tabs, even without an agent."""
-    data = host.call("terminal", "list", "--worktree", selector({"instanceId":target["worktree"]}),
-                     "--limit", "10000")
-    items, scope = data["terminals"], data["hostScope"]
-    require(data["truncated"] is False and data["totalCount"] == len(items)
-            and scope["hostIds"] == ["local"] and scope["omittedHostIds"] == [], SCOPE)
-    known = [v for v in s["sessions"].values() if v["runtime"] == host.runtime
-             and v["tree"] == target["tree"] and v["project"]==target["project"]
-             and (v["status"]=="active" or (not live and v is target)
-                  or (settlement and v["status"] in ("lost","closed") and v.get("departure")))]
-    seen,alive = set(),set()
-    for item in items:
-        term = token(item["handle"])
-        require(item["worktreeId"] == target["tree"] and item["worktreePath"] == target["project"]
-                and item["executionHostId"] == "local" and item["orphaned"] is False
-                and term not in seen, SCOPE)
-        seen.add(term)
-        if (item.get("verdict")=="exited" and item["connected"] is False and item.get("writable") is False):
-            continue
-        matches=[v for v in known if v["term"]==term and
-                 clean(item["ptyId"])+":"+token(item["incarnationId"])==v["instance"]]
-        require(len(matches)==1,"同树存在未核实的关联终端，拒绝回收")
-        if term==target["term"] and not live:
-            import org_resources
-            require(item["connected"] is False and item.get("writable") is False
-                    and org_resources._terminal(host,target)["state"]=="exited","原终端退出证据仍待核实")
-            continue
-        require(item["connected"] is True,"同树已知终端的连接状态仍待核实")
-        alive.add(term)
-    require(not live or target["term"] in alive, SCOPE)
+def _terminals(s, host, target, *, live, settlement=False, phase="view"):
+    tree = scope.tree_of(target)
+    items = scope.inventory(host, tree, phase)
+    scope.compare(s, host, tree, items, phase, target=target, live=live,
+                  settlement=settlement, pins=scope.prior(s, target))
 
 
 def _target(s, actor, b):
@@ -440,11 +417,10 @@ def issue(s, actor, sub, did, term, resource, instance, cid, auto_release=None, 
     require(not set(p["descendants"]).intersection(
         prior["binding"]["dispatch"] for prior in actor.get("stopBacklog",{}).values()),SCOPE)
     verify(target, True)
-    _terminals(s, host, target, live=True)
     info = _show(host, did)
     require(_binding(info) == b and _live(sub, info) == p["state"] and cid_for(host, term) == cid)
     require(not target.get("abandonFence") and p["state"]!="abandoned",PENDING)
-    _effects(host, info, b)
+    _effects(host, info, b, phase="stop")
     authorize(s, actor, host, b["run"])
     _check_task(s, actor, host, p, info)
     # Bind the two native observations and lifecycle.sh's intervening retention
@@ -465,6 +441,7 @@ def issue(s, actor, sub, did, term, resource, instance, cid, auto_release=None, 
         p["releaseRequest"]=str(uuid.uuid4())
     p["releaseAuthorized"]=(sub==STOP and auto_release=="1" and
                             info["terminalResource"].get("retainedReason")=="user_requested")
+    _terminals(s, host, target, live=True, phase="stop")
     p["phase"] = "issued"
     p["issuedAt"]=time.time()
     target["busy"] = target["stopFence"] = p["id"]
@@ -651,8 +628,8 @@ def _check(s, actor, host, p, phase):
     if phase == "receipt":
         return  # the native receipt may precede PTY and container exit
     if phase == "reconcile" or (phase=="0" and p.get("containerPin")):
-        _effects(host, info, b)
-        _terminals(s,host,target,live=False,settlement=True)
+        _effects(host, info, b, phase="pending")
+        _terminals(s,host,target,live=False,settlement=True,phase="pending")
         _gone(host, target, info, stopped_only=stopped_only)
     if phase in ("supplement","docker") and p.get("containerPin") and cid:
         require(cid==p["cid"] and _live_container(host,target)==p["containerPin"],PENDING)
@@ -669,8 +646,8 @@ def _check(s, actor, host, p, phase):
             require(cid and info["observation"]["exactWorker"] is True)
         else:
             require(status in ("exited","missing"))
-        _effects(host, info, b)
-        _terminals(s, host, target, live=status == "live")
+        _effects(host, info, b, phase="supplement")
+        _terminals(s, host, target, live=status == "live", phase="supplement")
         if p.get("containerPin") and status!="live":
             import org_resources
             require(org_resources._terminal(host,target)["state"]=="exited","原终端尚未证实退出")
@@ -688,6 +665,7 @@ def _clear(s, actor, p, release, confirmed):
     import org_closeout
     target = s["sessions"][p["target"]]
     org_closeout.record(target, p["sub"], confirmed, release=release)
+    scope.forget(actor, p["binding"])
     target["lastCloseout"]["request"] = p["id"]
     if p.get("releaseReceipt"):
         target["lastCloseout"]["releaseReceipt"] = p["releaseReceipt"]
@@ -848,6 +826,7 @@ def settle(s, sid):
     import org_closeout
     checked, target, b = settlement(s, sid)
     org_closeout.record(target, "release-check", False, release="released")
+    scope.forget(checked["sessions"][target["creator"]], b)
     target["lastCloseout"].update(resource=b["resource"], terminal="exited", container="absent")
     checked["version"] += 1
     commit(checked)
@@ -916,7 +895,7 @@ def reconcile(s, sid, request=None, *, seconds=None):
 
 def pending_status(s,a,p,reason):
     item=dict(summary(p),state="pending",exited=False,missing=reason,
-              next="等原实例退出后 team stop-check "+p["id"]+"。仍不明请 Owner 按主管 SID 和原请求复核")
+              next="等原实例退出后 team stop-check "+p["id"]+"。仍不明请 Owner 按主管 SID 和原请求复核。Check the original request only. Do not resend.")
     try:
         from org_state import read_window
         with read_window(3):
@@ -931,7 +910,13 @@ def pending_status(s,a,p,reason):
             if (p.get("releaseAuthorized") and not p.get("supplement")
                     and t["releaseState"]=="retained" and t.get("retainedReason")=="user_requested"
                     and info["worker"]["state"]=="stopped" and p.get("originalReceipt")):
-                item["next"]="已核实原停止回执，释放未发。确认回收原留任终端可执行 team stop-release "+p["id"]
+                # Do not suggest an additional release while its terminal scope is blocked.
+                _effects(host, info, b, phase="supplement")
+                _terminals(s, host, s["sessions"][p["target"]],
+                           live=info["observation"]["status"] == "live", phase="supplement")
+                item["next"]="Stop confirmed. Release not sent. 已核实原停止回执，释放未发。确认回收原留任终端可执行 team stop-release "+p["id"]
+    except scope.Blocked as exc:
+        item["missing"] = str(exc)
     except OBSERVE_ERRORS:
         pass
     return item

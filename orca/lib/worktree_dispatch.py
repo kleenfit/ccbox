@@ -7,6 +7,8 @@ import subprocess
 import sys
 import time
 
+import terminal_scope as scope
+
 from worktree_host import (Refused, clean, decode, directory, git_line, local_scope, read,
                            require, save, selector, token)
 from worktree_create import check_heads, head
@@ -88,36 +90,37 @@ def containers(host, tree):
     return ids
 
 
-def idle(host, tree):
-    for kind in ("terminal", "agent"):
-        flags = ("--limit", "10000") if kind == "terminal" else ()
-        result = host.call(kind, "list", "--worktree", selector(tree), *flags)
-        items = result[kind + "s"]
-        scope = result["hostScope"]
-        require(isinstance(items, list) and result["truncated"] is False
-                and scope["hostIds"] == ["local"] and scope["omittedHostIds"] == []
-                and (kind != "terminal" or result["totalCount"] == len(items)), "占用清单不完整")
-        if kind == "terminal":
-            handles = []
-            for item in items:
-                require(not item.get("agentIdentity"), "存在 Agent 终端。" + BUSY)
-                require(item["worktreeId"] == tree["id"] and item["worktreePath"] == tree["path"]
-                        and item["executionHostId"] == "local" and item["orphaned"] is False,
-                        "目标存在无法核实的终端")
-                # 1.4.313 keeps a display-only tab after an exec'd foreground
-                # process exits. Keep its handle in the exclusion set. It cannot
-                # stand in for proof that a particular Dispatch has been released.
-                empty = (item.get("verdict") == "exited" and item["connected"] is False
-                         and item.get("writable") is False and item["ptyId"] is None
-                         and item["incarnationId"] is None)
-                require(empty or (item["connected"] is True and item.get("verdict", "live") == "live"),
-                        "目标存在无法核实的终端")
-                handles.append(token(item["handle"]))
-        else:
-            require(not items, f"Orca 列出 {len(items)} 名 Agent。" + BUSY)
+def idle(host, tree, *, dispatch=None):
+    phase = "start" if dispatch is not None else "view"
+    items = scope.inventory(host, tree, phase)
+    live = []
+    for item in items:
+        if item.get("agentIdentity"):
+            scope.block(phase, "agent", item["handle"])
+        # Keep display-only tabs in the handle exclusion set.
+        if scope.display_only(item):
+            continue
+        if item.get("connected") is not True or item.get("verdict", "live") != "live":
+            scope.block(phase, "identity", item["handle"])
+        live.append(item)
+    result = host.call("agent", "list", "--worktree", selector(tree))
+    agents, hosts = result["agents"], result["hostScope"]
+    require(isinstance(agents, list) and result["truncated"] is False
+            and hosts["hostIds"] == ["local"] and hosts["omittedHostIds"] == [], "占用清单不完整")
+    require(not agents, f"Orca 列出 {len(agents)} 名 Agent。" + BUSY)
     ids = containers(host, tree)
     require(not ids, f"存在 {len(ids)} 个运行中的 ccbox 容器。" + BUSY)
-    return handles
+    if dispatch is not None and live:
+        if not (host.priv / "team-id").is_file():
+            scope.block("start", "binding", live[0]["handle"])
+        import org_state as db
+        import model_start
+        with db.locked() as s:
+            actor = model_start.actor(s, host, dispatch, tree)
+            scope.prepare(s, actor, host, tree, items, retry="--retry-of" in dispatch)
+            if actor.get("launchPeers"):
+                db.commit(s)
+    return [item["handle"] for item in items]
 
 
 def own_run(host, run_id):
@@ -445,7 +448,7 @@ def start(host, value, timeout, *args, grants=None, selection=None):
         import model_start
         verified = model_start.precheck(host,dict(opts,**{"--run":run}),tree)
     check_previous(host, data, tree, run, opts, verified=verified)
-    prior = idle(host, tree)
+    prior = idle(host, tree, dispatch=opts)
     host.refresh()
     require(target(host, key) == tree, "派发前工作树已变")
     host.check_terminal()

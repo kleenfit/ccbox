@@ -196,7 +196,7 @@ prepare_stop() {
   fi
   if ! team_tool stop-issue "$PRIV" "$OWN_SUB" "$OWN_DISPATCH" "$OWN_TERM" "$OWN_RESOURCE" \
       "$OWN_INSTANCE" "$OWN_PRE_IDS" "$OWN_AUTO_RELEASE" > "$PRIV/err" 2>&1; then
-    OWN_WHY="停止范围未核实，未执行。$(head -c 512 "$PRIV/err")"
+    OWN_WHY="Stop/release not sent. 回收未执行。$(head -c 1024 "$PRIV/err")"
     return 1
   fi
   local key
@@ -208,7 +208,7 @@ prepare_stop() {
 stop_check() {
   [ -n "${TEAM:-}" ] || return 0
   team_tool stop-check "$PRIV" "$1" > "$PRIV/err" 2>&1 || {
-    container_note "回收待复核。$(head -c 512 "$PRIV/err") 请 Owner 执行 ccbox lead stop-check $(cat "$PRIV/team-id")，勿重试。"
+    container_note "Original request pending. Do not resend. 回收待复核。$(head -c 1024 "$PRIV/err") 请 Owner 执行 ccbox lead stop-check $(cat "$PRIV/team-id")，勿重试。"
     CONFIRM_RC=75
     return 1
   }
@@ -219,7 +219,7 @@ confirm_worker_container() {
   if [ -n "${TEAM:-}" ]; then
     if [ "$RC" != 0 ]; then
       CONFIRM_RC=75
-      container_note "原请求回执不明。请用 orca team stop-check，必要时请 Owner 执行 ccbox lead stop-check $(cat "$PRIV/team-id")，勿重试。"
+      container_note "Receipt unknown. Do not resend. 原请求回执不明。请用 orca team stop-check，必要时请 Owner 执行 ccbox lead stop-check $(cat "$PRIV/team-id")，勿重试。"
       return 0
     fi
     stop_check receipt || return 0

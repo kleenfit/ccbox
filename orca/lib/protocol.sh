@@ -160,9 +160,9 @@ handle() {   # 处理一行请求
 handle_native() {
   local id="$1" n="$2" deferred="" flag full=""
   policy
-  # Only a host-issued marker can request a complete first-Run receipt.
+  # Only the host can request a complete first-Run or terminal-origin receipt.
   # Keep ordinary check output unchanged, including text mode.
-  if [ -n "${GATED:-}" ] && [ -z "$DENY" ] && [ "$(cat "$PRIV/out")" = new-run ]; then
+  if [ -n "${GATED:-}" ] && [ -z "$DENY" ] && [[ "$(cat "$PRIV/out")" =~ ^(new-run|pin-start)$ ]]; then
     if [ -z "$WT_JSON" ]; then FINAL+=(--json); WT_JSON=1; fi
     for flag in "${FINAL[@]}"; do
       if [ "$flag" = --full ]; then full=1; fi
