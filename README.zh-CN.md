@@ -23,9 +23,11 @@ ccbox 在 Mac 上用 Docker 运行编程智能体。从项目目录启动，按�
 python3 -IB tools/maint.py portable
 ```
 
-符合[宿主要求](#支持范围)的 Mac 可继续查看帮助、预演安装并跑完整离线测试。预演应打印 `Plan only`。如果已有安装入口，即使是断链，安装器也会停止。
+符合[宿主要求](#支持范围)的 Mac 可继续查看帮助、预演安装并跑完整离线测试。前两条命令让 Apple 系统工具在测试沙盒限制写入前初始化查找缓存。预演应打印 `Plan only`。如果已有安装入口，即使是断链，安装器也会停止。
 
 ```sh
+/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/git --version &&
+/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 --version &&
 ./ccbox --help &&
 python3 -IB tools/install.py --dry-run &&
 python3 -IB tools/maint.py check

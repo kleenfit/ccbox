@@ -30,6 +30,9 @@ jobs:
       - name: Verify macOS installation, selection, mail and lifecycle fixtures
         if: runner.os == 'macOS'
         run: |
+          # Initialize Apple's tool lookup cache before the sandbox restricts writes.
+          /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/git --version
+          /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 --version
           ./ccbox --help
           python3 -IB tools/install.py --dry-run
           python3 -IB tools/maint.py check

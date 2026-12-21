@@ -23,9 +23,11 @@ On a POSIX host with `/bin/bash` and Python 3.11+, run the portable checks.
 python3 -IB tools/maint.py portable
 ```
 
-On macOS with the [host prerequisites](#support-and-boundaries), check the launcher, preview the install and run the full offline suite. The preview prints `Plan only`. An existing entry, even a broken link, blocks installation.
+On macOS with the [host prerequisites](#support-and-boundaries), check the launcher, preview the install and run the full offline suite. The first two commands let Apple's system tools initialize their lookup cache before the tests restrict writes. The installer prints `Plan only`. An existing entry, even a broken link, blocks installation.
 
 ```sh
+/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/git --version &&
+/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 --version &&
 ./ccbox --help &&
 python3 -IB tools/install.py --dry-run &&
 python3 -IB tools/maint.py check
