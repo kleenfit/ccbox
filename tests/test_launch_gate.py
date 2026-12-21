@@ -32,6 +32,8 @@ class Admission(unittest.TestCase):
         common.mkdir(parents=True)
         (common / "HEAD").write_text("ref: refs/heads/main\n")
         self.env = dict(HOME=str(self.home), TMPDIR=str(self.home), PATH="/usr/bin:/bin",
+                        # Keep Apple's tool cache inside the fixture and compare stderr verbatim.
+                        xcrun_db=str(case / "xcrun_db"),
                         CCBOX_DIR=str(ROOT), HOME_VOL=VOLUME, ORCA_TERMINAL_HANDLE="term_new",
                         CCBOX_ORCA_BIN=str(self.home / "orca"), CCBOX_ORCA_DOCKER=str(self.home / "docker"),
                         CCBOX_ORCA_COMMON=str(common), CCBOX_ORCA_DIR=str(self.home / ".ccbox-orca"),
