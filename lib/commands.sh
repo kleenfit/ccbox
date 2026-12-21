@@ -92,6 +92,17 @@ cmd_interactive() {
   # let an independent launch run outside its one-use authorization gate.
   [ -z "${CCBOX_TEAM_BOOT:-}" ] || [ "${#launch_prefix[@]}" -gt 0 ] ||
     die "独立启动或续接缺少宿主放行程序"
+  if [ "$mode" = run ] && [ "$AGENT" = claude ] && [ -z "$DRYRUN" ] && [ "${#launch_prefix[@]}" -eq 0 ]; then
+    local option
+    for option in "${PASS[@]}"; do
+      case "$option" in
+        --) break ;;
+        --resume|--resume=*|-r|-r=*|-c|--continue)
+          say "Unmanaged resume. Check the original terminal to avoid concurrent history writes. / 非受管恢复无法排重，请核对原终端，避免共写历史。"
+          break ;;
+      esac
+    done
+  fi
   local run_args=(run --rm "$TTY" --detach-keys "$DETACH_KEYS" "${ARGS[@]}" "${MOUNTS[@]}"
                   -w "$PROJ" "$IMAGE" "${launch_prefix[@]}" "$binary" "${PASS[@]}")
   if [ -n "$FRONT" ]; then

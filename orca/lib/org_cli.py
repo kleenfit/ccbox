@@ -523,7 +523,12 @@ def main(mode, *args):
         print("on" if isolation() else "off")
         return
     if mode=="join":
-        return join(*args)
+        try:
+            return join(*args)
+        except recovery.ActiveClaude as exc:
+            # The bridge passes only this validated handle to the new PTY.
+            print(exc.term)
+            return 126
     if mode=="leave":
         return leave(*args)
     if mode=="full":

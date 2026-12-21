@@ -35,7 +35,20 @@ session_check_workspace() {
 }
 
 session_prepare() {
+  local registration="" managed=""
+  if [ -z "$DRYRUN" ]; then
+    case "${CCBOX_ORCA:-1}" in
+      0|off|no|false) ;;
+      *) if [ "$NET" != strict ] && [ "$TTY" = -it ] && [ -n "$GIT_COMMON" ]; then managed=1; fi ;;
+    esac
+    if [ -n "$MANUAL$LEAD" ] && [ -z "$managed" ]; then
+      die "Managed launch requires a linked Orca terminal at the Git root. 请从已接桥的 Orca 终端在工作树根目录启动，未执行。"
+    fi
+  fi
   orca_bridge "$1"
+  if [ -n "$managed" ] && [ "${#launch_prefix[@]}" -eq 0 ]; then
+    die "Registration unavailable. Client not started. 无法等待宿主登记，客户端未启动。"
+  fi
   if [ "$1" = run ] && [ -n "$ORCA_TERMINAL_HANDLE" ] && [ -z "$DRYRUN" ]; then
     # 从 Orca 启动时，用 exec 把这个脚本自己换成 docker，而且是一份改了名的 docker（见 orca_front）：
     # 终端前台就只剩一个进程，名字是 claude / codex / agy / cursor-agent。Orca 靠这个认 agent、决定往不往里打任务。
@@ -73,7 +86,7 @@ orca_bridge_stop() {
 }
 
 session_mounts() {
-  local file id bind control=""
+  local file id="" bind control=""
   [ -n "${GIT_COMMON:-}" ] || return 0
   # Version checks and other non-interactive processes cannot claim a TUI Worker.
   [ "$TTY" = -it ] || return 0
@@ -84,13 +97,18 @@ session_mounts() {
   # Send client arguments on a pipe, never in a recovery log or process title.
   printf '%s\0' "$HOME_VOL" "$ISOLATED" "$CODEX_ISOLATION" "${#EXPLICIT_RW[@]}" \
     "${EXPLICIT_RW[@]}" "${PASS[@]}" |
-  CCBOX_CAPTURE_LAUNCH=1 /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/grant_launch.py" \
+  CCBOX_CAPTURE_LAUNCH=1 CCBOX_REQUIRE_JOIN=1 /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/grant_launch.py" \
     "$ORCA_PRIV" "$PROJ" "$GIT_COMMON" "$ORCA_TERMINAL_HANDLE" "$AGENT" "$1" "$2" "$3" \
     "${#EXPLICIT_RO[@]}" "${EXPLICIT_RO[@]}" "${MOUNTS[@]}" > "$ORCA_PRIV/binds" ||
-    die "未能核实目录委派，终止启动"
-  if [ -s "$ORCA_PRIV/binds" ]; then
-    {
-      IFS= read -r id || die "缺少委派编号"
+    die "Launch or grant could not be verified. Not started. 无法核实启动记录或目录委派，未启动。"
+  {
+    IFS= read -r id || die "Missing launch gate. 缺少启动放行编号。"
+    if [ -z "${CCBOX_TEAM_BOOT:-}" ]; then
+      [[ "$id" =~ ^join:[0-9a-f]{32}$ ]] || die "Invalid registration gate. 登记放行编号异常。"
+      registration="${id#join:}"
+      IFS= read -r id || id=""
+    fi
+    if [ -n "$id" ]; then
       case "$id" in
         */session)
           [ "$AGENT" = codex ] && [ "$1" = run ] || die "独立控制通道仅用于 Codex"
@@ -100,18 +118,16 @@ session_mounts() {
       [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || die "委派编号异常"
       MOUNTS=()
       while IFS= read -r bind; do MOUNTS+=(--mount "$bind"); done
-    } < "$ORCA_PRIV/binds"
-    [ "${#MOUNTS[@]}" -gt 0 ] || die "缺少已核验挂载"
-    # 新容器先等待宿主核验实际挂载。超时或任命撤销时原入口和 Agent 均不会运行。
-    ARGS+=(--label "ccbox.grant=$id" --entrypoint /usr/bin/python3)
-    launch_prefix=(-ISB -c 'import os,sys,time
-gate="/tmp/ccbox-grant-"+sys.argv[1]
-for _ in range(300):
-    if os.path.isfile(gate):
-        os.unlink(gate)
-        os.execv("/opt/ccbox/entrypoint.sh",["/opt/ccbox/entrypoint.sh",*sys.argv[2:]])
-    time.sleep(.1)
-sys.exit("ccbox: 未收到宿主对目录委派的确认")' "$id")
+      [ "${#MOUNTS[@]}" -gt 0 ] || die "缺少已核验挂载"
+      ARGS+=(--label "ccbox.grant=$id")
+    fi
+  } < "$ORCA_PRIV/binds"
+  # A native grant and registration are independent. A team ticket already covers both.
+  if [ -n "$id$registration" ]; then
+    file="$CCBOX_DIR/orca/lib/launch_gate.py"
+    [ -s "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] || die "Missing launch gate. 缺少启动放行程序。"
+    ARGS+=(--entrypoint /usr/bin/python3)
+    launch_prefix=(-ISB -c "$(<"$file")" "$id" "$registration")
     if [ -n "$control" ]; then
       file="$CCBOX_DIR/orca/lib/codex_session.py"
       [ -s "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] || die "未核实 Codex 会话启动器"
@@ -204,13 +220,17 @@ orca_bridge() {   # $1 = run / shell。往 ARGS 里加挂载，并在后台启�
   # 留在前台进程组里就可能被当成那个 shell。disown：它的结束不归这个脚本管，也不要任何提示。
   if [ "$TTY" = -it ]; then interactive="$1"; fi
   set -m 2>/dev/null || true
-  CCBOX_TEAM_MANUAL="$MANUAL" CCBOX_TEAM_ISOLATED="$ISOLATED" \
+  CCBOX_JOIN_GATE="$registration" CCBOX_TEAM_MANUAL="$MANUAL" CCBOX_TEAM_ISOLATED="$ISOLATED" \
   CCBOX_ORCA_COMMON="${GIT_COMMON:-}" CCBOX_ORCA_BIN="$bin" CCBOX_ORCA_LOG="$logdir/bridge.log" CCBOX_ORCA_LEAD_AGENTS="$ORCA_LEAD_AGENTS" \
     "$bridge" "$ORCA_PRIV" "$PROJ" "$note" "$interactive" </dev/null >/dev/null 2>&1 &
   ORCA_BRIDGE_PID=$!
   set +m 2>/dev/null || true
   disown "$ORCA_BRIDGE_PID" 2>/dev/null || true
-  say "Orca bridge starting. Registration and role not confirmed. Check ccbox lead. / Orca 桥正在启动，登记和职级待核实，请在宿主用 ccbox lead 查看。"
+  if [ "${#launch_prefix[@]}" -gt 0 ]; then
+    say "Orca bridge starting. Waiting for registration. / Orca 桥正在启动，等待宿主登记。"
+  elif [ -n "$interactive" ]; then
+    say "Outside managed mode. Use the worktree root for registration. / 当前不受管，如需登记请在工作树根目录启动。"
+  fi
 }
 
 # ---- 让 Orca 认得出终端前台是哪个 agent

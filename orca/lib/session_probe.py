@@ -349,12 +349,15 @@ def codex(pid):
                     check(stat_fields(pid) == daemon_stat and writer(tui, allow_absent=True) is None)
             return sid, version(payload.get("cli_version")), isolated
 
-def claude_turn(pid, session, stream, ver):
-    # The CLI re-writes its per-PID lease. Bind Linux start ticks, launch
-    # instant and the transcript inode, not the replaceable lease inode.
+def claude_lease(session, ver):
     check(session.get("kind") == "interactive" and session.get("entrypoint") == "cli"
           and session.get("procStart") == str(before[-1]) and ver and session.get("version") == ver
           and type(session.get("startedAt")) is int)
+
+def claude_turn(pid, session, stream, ver):
+    # The CLI re-writes its per-PID lease. Bind Linux start ticks, launch
+    # instant and the transcript inode, not the replaceable lease inode.
+    claude_lease(session, ver)
     args = (pid / "cmdline").read_bytes()
     check(0 < len(args) <= MAX_LINE)
     result["process"] = dict(pid=int(pid.name), start=before[-1],
@@ -416,6 +419,15 @@ def claude(pid):
         sid = session["sessionId"]
         check(re.fullmatch(UUID, sid) and session["pid"] == int(pid.name)
               and session["cwd"] == project and (not expected or expected == sid))
+        if mode == "lease":
+            # Admission needs no prompt, command line, history or RC status.
+            ver = version(session.get("version"))
+            claude_lease(session, ver)
+            with regular(root / "sessions" / (pid.name + ".json")) as stream:
+                again = read_record(stream)
+            claude_lease(again, ver)
+            check(all(again[k] == session[k] for k in ("pid", "startedAt", "sessionId", "cwd")))
+            return sid, ver, None
     else:
         sid = expected
         # A possibly active writer in another container is not ours to retire.
@@ -444,12 +456,13 @@ try:
     extended = mode=="continuation" and agent in ("codex","claude")
     if extended:
         mode="live"
-    check(os.getuid() == DEV and agent in ("claude", "codex") and mode in ("live","history"))
+    check(os.getuid() == DEV and agent in ("claude", "codex")
+          and (mode in ("live","history") or (agent == "claude" and mode == "lease")))
     check((mode == "live" and not expected) or re.fullmatch(UUID, expected))
     check(Path(project).is_absolute() and Path(project).is_dir()
           and str(Path(project).resolve(strict=True)) == project)
     root = HOME / ("." + agent)
-    pid, before = processes() if mode == "live" else (None, None)
+    pid, before = processes() if mode != "history" else (None, None)
     sid, ver, flag = (claude if agent == "claude" else codex)(pid)
     if pid is not None:
         check(processes() == (pid, before))

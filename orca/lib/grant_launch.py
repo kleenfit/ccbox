@@ -69,6 +69,11 @@ def main(priv, project, common, term, agent, mode, shim, binary, count, *args):
         origin = os.environ if os.environ.get("ORCA_TERMINAL_HANDLE") == term else None
         launch["recovery"] = metadata(agent, volume, bool(separate), isolation, explicit,
                                       values[:int(n)], values[int(n):], origin=origin)
+        if mode == "run" and launch["recovery"].get("resumeKind") == "selector":
+            print("ccbox: Claude chooses the ID later. Check the original terminal first. "
+                  "Two writers can diverge on shared history.\n"
+                  "Claude 尚未选定会话 ID，无法提前排重。请先核对原终端，同时写入可能造成历史分歧。",
+                  file=sys.stderr)
     ticket = os.environ.get("CCBOX_TEAM_BOOT")
     result = selection = None
     if ticket:
@@ -105,11 +110,15 @@ def main(priv, project, common, term, agent, mode, shim, binary, count, *args):
         launch["snapshot"] = snapshot(project, mounts)
         save(Path(priv) / "mounts.json", launch)
     except (OSError, Refused):
-        if result or ticket:
+        if result or ticket or os.environ.get("CCBOX_REQUIRE_JOIN") == "1":
             raise
         # A non-delegated session remains usable on legacy layouts. Without
         # this host record it can never grant directories, even if appointed.
         print("ccbox: 未记录可核验的启动挂载，本会话禁用目录委派", file=sys.stderr)
+    # Ticketed starts already wait for org_spawn to commit the registration.
+    # An ordinary native grant alone proves mounts, not team admission.
+    if not ticket and os.environ.get("CCBOX_REQUIRE_JOIN") == "1":
+        print("join:" + uuid.uuid4().hex)
     if result or ticket:
         print(key + ("/session" if channel else ""), *mounts, sep="\n")
 

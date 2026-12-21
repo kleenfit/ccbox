@@ -27,6 +27,16 @@ The staff screen compares the local runtime, terminal, PTY instance and worktree
 
 Changing directory with `cd` does not move an Orca terminal. With the bridge enabled, launch and resume check the physical directory. A subdirectory is valid until a nested checkout boundary. Mounts and privileges do not expand. Resolve an unknown workspace before launch. Standalone CLI use needs no Orca terminal. If a worktree mismatch blocks launch, return to the indicated directory or open a terminal in the intended workspace. Verify the original session ID and profile before `--resume`. A starting bridge has not confirmed registration. Leave existing sessions alone. Redirected consoles put advisory details on stderr. `ccbox lead list` still returns registry JSON only.
 
+### 启动与恢复 · Launch and resume
+
+启用桥、在 Orca 交互终端从 Git 工作树根目录启动时，新容器先等待宿主完成登记。有目录委派还要等授权。登记失败或等候超时，客户端不会执行。先用宿主 `ccbox lead` 核实原终端和派发，再决定是否重试。独立 CLI 和普通子目录不自动登记，要求受管时请回到树根。
+
+With the bridge enabled, an interactive launch at the Git worktree root waits in a new container for host registration and any required mount approval. Failure or timeout prevents the client from running. Check the original terminal and dispatch in `ccbox lead` before retrying. Standalone CLI and ordinary subdirectory launches do not register automatically. Use the root for managed work.
+
+受管恢复请优先用 `ccbox --resume <UUID>`。若同一实际 Claude 配置卷上的同一原生 ID 仍由已核实的前台客户端使用，请返回提示的原终端。标签名、项目、职级 SID、远控连接状态都不能证明重复。选择器 `ccbox --resume`、按名称选择、`--continue` 和非受管启动无法保证排重。请先检查原终端，避免两个进程共写历史、各自推进。尚未识别的会话、同时起步或在客户端内切换也可能漏检。ccbox 不自动分叉、关停或接管。
+
+Prefer `ccbox --resume <UUID>` for a managed Claude resume. If a verified foreground client still uses that native ID on the same physical profile volume, return to the indicated terminal. Titles, projects, staff SIDs and Remote Control status do not establish a match. Check the original terminal before using the `ccbox --resume` picker, a name, `--continue` or an unmanaged client. Two writers may diverge on shared history. Unidentified clients, simultaneous starts and in-client switches can escape detection. ccbox never forks, closes or takes over a session on your behalf.
+
 先用 `orca team me` 和 `orca team list` 核对本人职级、员工完整 SID 及汇报关系。`TREE` 是当前仓库清单返回的已有树完整 ID 或实例 selector。`RUN`、`TASK`、`DISPATCH`、`QUESTION` 和 `APPROVAL` 都取自原生回执。示例按需要选择，不能把不同处理方式串在一起自动执行。以下均为员工容器内命令。宿主专用命令另行标明。
 
 Check your role and the employee's current manager first. Use full session IDs, a verified checkout and the original native IDs. Examples are alternatives. Issue one request at a time and keep the key. Use the same key to check uncertain outcomes.

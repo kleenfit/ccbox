@@ -42,6 +42,13 @@ relay() {
     while IFS= read -r line <&5; do
       id="${line%% *}"
       rest="${line#* }"
+      # One host-only admission reply. Its 33-character key cannot be an RPC
+      # id. The waiting entrypoint has no DAC_OVERRIDE for dev's private DIR.
+      if [[ "$id" =~ ^J[0-9a-f]{32}$ ]]; then
+        (umask 022; set -C; printf '%s\n' "$rest" > "$DIR/registration") &&
+          ln "$DIR/registration" "$DIR.$id"
+        continue
+      fi
       valid_id "$id" || continue
       printf '%s\n' "$rest" > "$DIR/r.$id.tmp" && mv -f "$DIR/r.$id.tmp" "$DIR/r.$id"
     done

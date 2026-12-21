@@ -330,6 +330,11 @@ def record(s, row, actor):
     require(all(v["status"] != "active" or (row["cid"] != v["cid"]
                 and (row["runtime"], row["term"]) != (v["runtime"], v["term"]))
                 for v in s["sessions"].values()), "原终端已有会话记录")
+    if row.get("agent") == "claude" and row.get("mode") == "run" and row.get("recovery"):
+        if row["recovery"].get("resumeKind") == "exact":
+            from org_recovery import check_claude
+            check_claude(s, row)
+        row["recovery"].pop("resumeKind", None)
     policy.register(s, row, actor)
     with marker(row).open("x") as out:
         out.write(row["id"])

@@ -13,7 +13,7 @@ import uuid
 sys.path.append(str(Path(__file__).resolve().parent))
 import org_policy as policy
 import model_choices as choices
-from org_state import ROOT, Local, commit, locked, marked, safe_env, verify
+from org_state import ROOT, Local, commit, locked, marked, read_deadline, read_window, safe_env, verify
 from grant_dispatch import cid_for
 from worktree_dispatch import INSPECT, LABELS, docker
 from worktree_host import Host, Refused, decode, directory, require, selector, token
@@ -45,11 +45,24 @@ def metadata(agent, volume, separate, isolation, ro, rw, args, *, origin=None):
         rec[field] = value
     stock = set()
     i, awaiting_id = 0, False
+    resume, fork = [], False
     while i < len(args):
         flag, sep, val = args[i].partition("=")
         i += 1
         if flag == "--":
             break
+        if agent == "claude":
+            if flag == "--permission-mode":
+                # Consume just its value. Never record or replay the chosen mode.
+                rec["custom"] = True
+                if not sep and i < len(args) and not args[i].startswith("-"):
+                    i += 1
+                continue
+            if flag == "--fork-session":
+                fork = rec["custom"] = True
+                continue
+            if flag in ("-c", "--continue", "--resume", "-r", "--session-id"):
+                resume.append(flag)
         if flag == "resume" and agent == "codex":
             if sep or awaiting_id or rec["sessionId"]:
                 rec["custom"] = True
@@ -110,6 +123,13 @@ def metadata(agent, volume, separate, isolation, ro, rw, args, *, origin=None):
                     rec["custom"] = True
         else:
             rec["custom"] = True
+    if fork:
+        # A user-requested fork does not own the source ID. Let the normal
+        # observer identify its new lease instead of pinning the source.
+        rec["sessionId"] = None
+    elif any(flag != "--session-id" for flag in resume):
+        rec["resumeKind"] = ("exact" if len(resume) == 1 and resume[0] in ("-r", "--resume")
+                             and native_id(rec["sessionId"]) else "selector")
     return rec
 
 
@@ -349,13 +369,54 @@ def evidence(host, row):
     return "detached" if found else "exited"
 
 
+class ActiveClaude(Refused):
+    def __init__(self, term):
+        self.term = term
+        super().__init__(f"Terminal {term} is running this Claude session. Return there.\n"
+                         f"终端 {term} 正在运行此 Claude 会话，请返回原终端。")
+
+
+def check_claude(s, row):
+    """A matching registration is a locator, never evidence of a live writer."""
+    rec = row["recovery"]
+    keys = ("engine", "volume", "volumeIdentity", "sessionId")
+    if (rec.get("source") != "container" or rec.get("unconfirmed")
+            or not native_id(rec.get("sessionId")) or not all(rec.get(k) for k in keys)):
+        return
+    end = min(read_deadline() or float("inf"), time.monotonic() + 4)
+    with read_window(end - time.monotonic()):
+        for other in s["sessions"].values():
+            data = other.get("recovery") or {}
+            if (other["id"] == row["id"] or other["status"] != "active"
+                    or other["agent"] != "claude" or other.get("mode") != "run"
+                    or data.get("source") != "container" or data.get("unconfirmed")
+                    or "exitCode" in data or any(data.get(k) != rec[k] for k in keys)):
+                continue
+            try:
+                term = token(other["term"])
+                require(term.startswith("term_") and len(term) > 5)
+                host = verify(other)
+                require(docker(host, "info", "-f", "{{.ID}}") == rec["engine"])
+                current = container(host, other, rec["volume"])
+                require(all(data.get(k) == v for k, v in current.items()))
+                probe(host, other, rec["sessionId"], "lease")
+                host.guard()
+                require(marked(other))
+            except ERRORS:
+                # Stale or ambiguous evidence must not ban legitimate use.
+                continue
+            raise ActiveClaude(term)
+
+
 def conflicts(s, row):
     rec = row["recovery"]
+    if row["agent"] == "claude":
+        check_claude(s, row)
     for other in s["sessions"].values():
         if other["id"]==row["id"] or other["status"] not in ("active","closing"):
             continue
         data = other.get("recovery",{})
-        require(not (rec.get("sessionId") and data.get("sessionId")==rec["sessionId"]
+        require(not (row["agent"] != "claude" and rec.get("sessionId") and data.get("sessionId")==rec["sessionId"]
                      and other["agent"]==row["agent"])
                 and other["worktree"]!=row["worktree"] and other["project"]!=row["project"],
                 "会话或工作树已占用")
