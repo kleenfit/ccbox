@@ -41,8 +41,24 @@ def _live(item):
                 agent={"agy": "antigravity", "cursor-agent": "cursor"}.get(agent, agent))
 
 
+def _in_workspace(root, target):
+    """Physical containment stops at the first nested checkout, including a .git file."""
+    if root not in (target, *target.parents):
+        return False
+    while target != root:
+        if target.name.casefold() == ".git":
+            return False
+        try:
+            (target / ".git").lstat()  # never follow a repository-controlled pointer
+        except FileNotFoundError:
+            target = target.parent
+        else:
+            return False
+    return True
+
+
 def check_workspace(handle, project):
-    """A positive mismatch is actionable before even preparing a container."""
+    """Check the actual launch directory before any Git pins, grants or Docker calls."""
     from lead_text import preference
     from lead_ui import clean as display
     import sys
@@ -50,13 +66,15 @@ def check_workspace(handle, project):
     try:
         _, reply = _query(handle)
         tab = _live(reply["terminal"])
-        require(tab["term"] == handle)
+        require(tab["term"] == handle and handle.startswith("term_")
+                and tab["tree"] == token(tab["tree"].partition("::")[0]) + "::" + tab["project"])
+        root, target = directory(Path(tab["project"])), directory(Path(project))
+        require(Path.cwd() == target and not (root / ".git").is_symlink())
+        if _in_workspace(root, target):
+            return
     except ERRORS:
-        print("ccbox: " + ("Orca 终端状态未知，尚未核验桥接或职级。请用 ccbox lead 复核" if zh else
-              "Orca terminal status unknown. Bridge and role unverified. Check ccbox lead"), file=sys.stderr)
-        return
-    if tab["project"] == project:
-        return
+        sys.exit("ccbox: " + ("Orca 终端或所属工作树未知，未启动。请用 ccbox lead 核对工作区和原会话 ID。" if zh else
+                 "Orca terminal or worktree unknown. Not started. Check the workspace and original session ID with ccbox lead."))
     if zh:
         note = (f"工作树不符，未启动。Orca 终端所属目录为 {display(tab['project'])}\n"
                 f"当前目录为 {display(project)}。cd 不会切换 Orca 工作区。\n"

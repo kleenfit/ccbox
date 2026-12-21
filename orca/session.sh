@@ -16,11 +16,18 @@ session_labels() {
 
 session_check_workspace() {
   local bin
-  [ -z "$DRYRUN" ] && [ "$NET" != strict ] && [ -t 0 ] && [ -t 1 ] || return 0
+  [ -z "$DRYRUN" ] && [ "$NET" != strict ] || return 0
   case "${CCBOX_ORCA:-1}" in 0|off|no|false) return 0 ;; esac
-  [ -d "$PROJ/.git" ] || [ -f "$PROJ/.git" ] || return 0
+  # A redirected restore is still a launch. Only noninteractive shell
+  # commands and version/help probes are outside the client launch path.
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    [ "$1" = run ] || return 0
+    if [ "${#PASS[@]}" -eq 1 ]; then
+      case "${PASS[0]}" in --version|-V|--help|-h) return 0 ;; esac
+    fi
+  fi
   bin="$(command -v orca 2>/dev/null || true)"
-  case "$bin" in /*) ;; *) return 0 ;; esac
+  case "$bin" in /*) ;; *) die "Orca CLI unavailable. Not started. 找不到 Orca，无法核对工作树，未启动。" ;; esac
   # Check the terminal's worktree before preparing Git pins, grants or Docker.
   # A match here never substitutes for the bridge's later identity checks.
   CCBOX_ORCA_BIN="$bin" /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/org_cli.py" \

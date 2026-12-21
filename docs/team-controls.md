@@ -23,9 +23,9 @@ Run `ccbox lead` in a host terminal. A missing or invalid preference selects Eng
 
 The staff screen compares the local runtime, terminal, PTY instance and worktree against the host registry. Press `R` to refresh. Managed changes still require host verification. **Host** covers unmatched local terminals such as a standalone Codex. **Registration failed** requires a matching failure record. Older attempts without instance evidence are unverified. Use `C` to investigate lost or disconnected sessions. Read-only rows cannot be appointed, taken over or assigned work. A failed or partial query shows unknown. An independent Worker needs no manager.
 
-在一个工作区内执行 `cd` 不会切换终端所属的 Orca 工作区。若恢复前发现错树，回到提示的原目录，或在目标工作区打开终端，再核对原会话 ID 和配置后使用 `--resume`。桥启动提示只表示正在尝试登记。无须关闭旧会话。重定向时补充说明走标准错误，`ccbox lead list` 仍只返回登记 JSON。
+在一个工作区内执行 `cd` 不会切换终端所属的 Orca 工作区。启用桥时，客户端启动和恢复都先核对物理目录。允许树内普通子目录，不跨嵌套检出，不扩大挂载或任命权限。工作树身份未知时先核实再启动。独立 CLI 无需 Orca 终端。若恢复前发现错树，回到提示的原目录，或在目标工作区打开终端，再核对原会话 ID 和配置后使用 `--resume`。桥启动提示只表示正在尝试登记。无须关闭旧会话。重定向时补充说明走标准错误，`ccbox lead list` 仍只返回登记 JSON。
 
-Changing directory with `cd` does not move an Orca terminal. If a worktree mismatch blocks launch, return to the indicated directory or open a terminal in the intended workspace. Verify the original session ID and profile before `--resume`. A starting bridge has not confirmed registration. Leave existing sessions alone. Redirected consoles put advisory details on stderr. `ccbox lead list` still returns registry JSON only.
+Changing directory with `cd` does not move an Orca terminal. With the bridge enabled, launch and resume check the physical directory. A subdirectory is valid until a nested checkout boundary. Mounts and privileges do not expand. Resolve an unknown workspace before launch. Standalone CLI use needs no Orca terminal. If a worktree mismatch blocks launch, return to the indicated directory or open a terminal in the intended workspace. Verify the original session ID and profile before `--resume`. A starting bridge has not confirmed registration. Leave existing sessions alone. Redirected consoles put advisory details on stderr. `ccbox lead list` still returns registry JSON only.
 
 先用 `orca team me` 和 `orca team list` 核对本人职级、员工完整 SID 及汇报关系。`TREE` 是当前仓库清单返回的已有树完整 ID 或实例 selector。`RUN`、`TASK`、`DISPATCH`、`QUESTION` 和 `APPROVAL` 都取自原生回执。示例按需要选择，不能把不同处理方式串在一起自动执行。以下均为员工容器内命令。宿主专用命令另行标明。
 
@@ -152,6 +152,10 @@ orca team stop-release "$REQUEST"
 orca team abandon --dispatch "$DISPATCH" --request drop-01 --reason "本轮取消" --keep-resources
 orca team abandon-check drop-01
 ```
+
+派到当前树或已有树前，桥核对同树终端。已证实独立的窗格可以保留。回收前重新核对原生绑定和实例。若提示“未发出”，请按终端编号找使用者核实，必要时等其正常退出，或另选树派工。此次拒绝没有产生新的待复核请求。不要关闭陌生终端。若原请求待复核，按原编号查 `orca team stop-check`，不要重发。
+
+Before a current or existing worktree start, the bridge checks other terminals. Verified independent panes can stay open. It checks bindings and instances again before cleanup. If the request was **not sent**, check the terminal handle with its owner, wait for normal exit or choose another tree. No new request needs reconciliation. Leave unfamiliar terminals alone. For a **pending** request, use `orca team stop-check` with its original ID and do not resend.
 
 停止后桥在原请求上有界复核。`receiptConfirmed=false` 表示缺少原回执。证实退出仍保留这一历史事实。已知无关的员工可以继续，关联派发、树、依赖和子链须等待。只有原主管确认停止已有原生回执、此前明确授权留任清理、原释放从未发出且身份与资源仍一致时，才可用 `stop-release` 在锁内首次补发释放。用户另行保留、结果不明、缺证据时不得替代执行。疑难时请 Owner 在宿主用 `ccbox lead stop-check "$MANAGER_SID"`，原生自动释放无停止计划时用 `ccbox lead release-check "$SID"`。
 

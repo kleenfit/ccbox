@@ -262,23 +262,29 @@ esac
         self.readonly(screen)
         self.assertEqual("active", json.loads((db.store() / "registry.json").read_text())["sessions"]["abc"]["status"])
 
-    def launch(self):
+    def launch(self, *, tty=True, resume=True):
         master, slave = pty.openpty()
         try:
-            return subprocess.run([self.install / "ccbox", "--agent", "claude", "--", "--resume", "secret-prompt"],
-                                  cwd=self.project, env=host_env(self.env), stdin=slave, stdout=slave,
+            argv = [self.install / "ccbox", "--agent", "claude"]
+            if resume:
+                argv.extend(["--", "--resume", "secret-prompt"])
+            fd = slave if tty else subprocess.DEVNULL
+            return subprocess.run(argv, cwd=self.project, env=host_env(self.env), stdin=fd, stdout=fd,
                                   stderr=subprocess.PIPE, timeout=12, text=True)
         finally:
             os.close(slave)
             os.close(master)
 
-    def test_resume_in_wrong_checkout_stops_before_docker_and_points_to_real_tab(self):
+    def install_launcher(self):
         self.install = self.case / "install"
         for folder in ("lib", "orca"):
             shutil.copytree(ROOT / folder, self.install / folder, ignore=shutil.ignore_patterns("as", "log"))
         shutil.copy2(ROOT / "ccbox", self.install / "ccbox")
         self.project = self.case / "main"
         self.project.mkdir()
+
+    def test_resume_in_wrong_checkout_stops_before_docker_and_points_to_real_tab(self):
+        self.install_launcher()
         child = self.case / "组件 layer"
         def git(*args):
             subprocess.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args], cwd=self.project,
@@ -301,6 +307,48 @@ esac
         self.assertNotEqual(0, self.launch().returncode)  # sentinel Docker denies the next step
         self.assertTrue((self.home / "docker").exists())
         self.assertNotIn("secret-", (self.home / "calls").read_text())
+
+    def test_workspace_guard_checks_subdirectories_redirects_and_unknown_before_docker(self):
+        self.install_launcher()
+        root = self.project
+        (root / ".git").mkdir()
+        current = tab(worktreeId="demo::"+str(root), worktreePath=str(root))
+        self.reply([], terminal=current)
+        marker = self.home / "docker"
+        inside = root / "合法 子目录"
+        nested = root / "linked"
+        other = self.case / "main-other"
+        for path in (inside, nested, other):
+            path.mkdir()
+        (nested / ".git").write_text("gitdir: inaccessible\n")
+        (nested / "src").mkdir()
+        (root / "alias").symlink_to(other, target_is_directory=True)
+        for path, tty, resume in ((other, True, False), (root/"alias", False, True),
+                                  (nested/"src", True, True)):
+            self.project = path
+            with self.subTest(path=path):
+                result = self.launch(tty=tty, resume=resume)
+                self.assertIn("Worktree mismatch", result.stderr)
+                self.assertNotIn("secret-", result.stderr)
+                self.assertFalse(marker.exists())
+        self.project = inside
+        for item in (dict(current, worktreeId="demo::"+str(other)),
+                     dict(current, incarnationId=None), dict(current, executionHostId="remote")):
+            self.reply([], terminal=item)
+            result = self.launch()
+            self.assertIn("unknown", result.stderr)
+            self.assertNotIn("secret-", result.stderr)
+            self.assertFalse(marker.exists())
+        self.reply([], terminal=current)
+        self.launch()
+        self.assertTrue(marker.exists())  # legal subdirectory reaches sentinel, no extra mounts
+        marker.unlink()
+        before = (self.home / "calls").read_bytes()
+        self.env.pop("ORCA_TERMINAL_HANDLE")
+        self.project = other
+        self.launch()
+        self.assertTrue(marker.exists())
+        self.assertEqual(before, (self.home / "calls").read_bytes())
 
     def test_postcheck_still_rejects_changed_path_or_reused_handle(self):
         original = tab()
