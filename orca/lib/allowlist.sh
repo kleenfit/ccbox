@@ -190,6 +190,7 @@ flag_kind_lead() {   # $1 子命令，$2 参数名。领导多出来的参数；
     "worker-start --keep-open") echo bool ;;
     "worker-start --agent") echo agent ;;
     "worker-start --model") echo model ;;
+    "worker-start --model-control") echo control ;;
     "worker-start --worktree") echo worktree ;;
     "worker-start --name") echo name ;;
     "worker-start --group") echo group ;;

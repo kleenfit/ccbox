@@ -198,6 +198,8 @@ def visible(s, actor):
 def operate(s, actor, args):
     require(args, "需要 team 子命令")
     cmd, *a = args
+    if actor is not None and s["sessions"][actor].get("abandonFence"):
+        require(cmd=="me","撤派或结果待核，仅可核对身份和指南，请联系直属主管")
     if cmd == "appoint" and len(a) in (2,3):
         manager = a[2] if len(a) == 3 else "auto"
         return change(s, actor, a[0], a[1], None if manager == "none" else manager)
@@ -217,8 +219,8 @@ def operate(s, actor, args):
             return org_handover.inspect(s,a[0])
         if cmd=="release-check" and len(a)==1:
             return org_stop.settle(s, a[0])
-        if cmd=="stop-check" and len(a)==1:
-            return org_stop.reconcile(s,a[0])
+        if cmd=="stop-check" and len(a) in (1,2):
+            return org_stop.reconcile(s,*a)
         if cmd=="transfer-mail" and len(a)==3:
             return org_mail.transfer(s,*a)
         if cmd == "recovery" and a in ([],["--all"]):
@@ -269,6 +271,22 @@ def operate(s, actor, args):
             return s["profiles"].get(a[0], [])
         raise ValueError("无法识别的 Owner 请求")
     row = s["sessions"][actor]
+    if cmd=="stop-check":
+        return org_stop.status(s,row,a)
+    if cmd=="stop-release" and len(a)==1:
+        return org_stop.supplement(s,row,a[0])
+    import org_direct
+    if cmd in ("abandon","abandon-check"):
+        import org_abandon
+        return org_abandon.handle(s,row,cmd,a)
+    if cmd in ("deny","deny-check"):
+        import org_approval
+        return org_approval.handle(s,row,cmd,a)
+    if cmd in org_direct.COMMANDS:
+        return org_direct.handle(s, row, cmd, a)
+    if cmd == "model":
+        from org_models import handle
+        return handle(s, row, a)
     if cmd in ("continue","continue-check"):
         import org_continue
         return org_continue.handle(s,row,a,check=cmd=="continue-check")
@@ -289,16 +307,16 @@ def operate(s, actor, args):
         result = policy.inbox(s, actor, peek=bool(a))
         require(len(json.dumps(result,ensure_ascii=False).encode()) < 480000, "信件过多，请宿主归档")
     elif cmd=="send" and len(a) in (2,3):
-        peer(s, a[0])
-        result = policy.send(s, actor, a[0], a[1], request=a[2] if len(a)>2 else None)
+        result = org_direct.ordinary(s,row,peer(s,a[0]),a[1],request=a[2] if len(a)>2 else None)
     elif cmd=="reply" and len(a) in (3,4):
-        peer(s, a[0])
-        result = policy.send(s, actor, a[0], a[2], reply=a[1], request=a[3] if len(a)>3 else None)
+        result = org_direct.ordinary(s,row,peer(s,a[0]),a[2],reply=token(a[1]),request=a[3] if len(a)>3 else None)
     elif cmd in ("progress","complete") and len(a)==1:
         require("job" in row and row["job"]["state"]=="working", "无进行中的独立任务")
         if row["manager"]:
             peer(s, row["manager"])
-            policy.send(s, actor, row["manager"], cmd+" "+row["job"]["id"]+" "+a[0])
+            # The independent job already owns its report. The role notice carries only a reference.
+            policy._record(s,actor,"独立任务 "+cmd+" "+row["job"]["id"],[actor],None,
+                           dict(job=row["job"]["id"]),[row["manager"]])
         require(a[0].strip() and len(a[0].encode())<=3900)
         row["job"].update(report=a[0], at=time.time())
         if cmd=="complete":
@@ -318,9 +336,14 @@ def operate(s, actor, args):
 
 def gate(s, r, args):
     """Serialize managed starts, native reads and destructive dispatches against transfers."""
-    org_stop.require_free(r)
+    org_stop.require_free(r,scoped=True)
     require(r["status"]=="active" and not r.get("busy"), "会话已冻结或操作未决")
     host = verify(r, True)
+    require(not r.get("abandonFence"),"撤派或结果待核，禁止使用原派发权限")
+    held=tuple(org_stop.fences.withdrawn(s,r))
+    if r.get("stopPlan") or (held and args[:2] in (["orchestration","worker-start"],
+                                                    ["orchestration","task-create"])):
+        org_stop.gate_scope(s,r,host,args)
     if r["role"]!="worker" and not (args[:1]==["orchestration"] and len(args)>1
             and args[1] in ("check","reply","run-current","run-list","run-show","brief")):
         eligible(s,r)
@@ -328,10 +351,26 @@ def gate(s, r, args):
         require(r.get("reader"),"固定团队 Leader 请先 run-create 创建独立的下级 Run")
     if args[:1]==["orchestration"] and len(args)>1:
         sub = args[1]
+        if held and sub=="task-update" and "--id" in args:
+            rows=org_review.tasks(host,r,r["reader"]["id"])
+            org_stop.fences.dependencies(s,r,rows,{token(org_mail.option(args,"--id"))})
+        if held and any(org_mail.option(args,"--dispatch")==w["custody"]["dispatch"] for w in held):
+            require(sub=="worker-show","撤派后仅核对原派发和占用，原会话退出后用 team abandon-check")
+        if sub == "worker-start" and "--help" not in args:
+            import model_start
+            require(not r.get("modelStarting"),model_start.WAIT)
+            retry = org_mail.option(args,"--retry-of")
+            require(not retry or retry not in r.get("modelRetries",{}),"已为原派发发起过重试，请核对原请求")
         org_mail.begin(s, r, host, args)
         def flag(name):
             require(args.count(name) <= 1, "参数不能重复")
             return args[args.index(name)+1] if name in args else None
+        if sub == "worker-start" and "--help" not in args:
+            import model_choices as choices
+            if any(k in args for k in choices.SELECT):
+                pins = {k:flag(k) for k in ("--agent", *choices.SELECT) if k in args}
+                wanted = choices.selected(pins, native=True)
+                choices.preflight(host, r, pins["--agent"], wanted, pins.get("--model-control"))
         dispatch = flag("--dispatch") or flag("--retry-of")
         if flag("--to") and flag("--to").startswith("dispatch:"):
             dispatch = flag("--to")[9:]
@@ -386,17 +425,41 @@ def gate(s, r, args):
     commit(s)
     if r.get("newRun"):
         print("new-run")
+    if r.get("replyRecipient"):
+        print("pinned-reply")
+
+
+def od_access(s,r,family):
+    require(r["status"]=="active" and r["role"]=="od" and r.get("fullEpoch") and not r.get("native")
+            and not any(r.get(k) for k in ("busy","pending","transfer","continuing","abandonFence")),
+            "仅 Owner 授权的在职 O_Director 能发起 full")
+    eligible(s,r)
+    org_stop.require_free(r,scoped=True)
+    s.setdefault("fullCalls",[]).append(dict(actor=r["id"],at=time.time(),family=family,epoch=r["fullEpoch"]))
+
+
+def host_query(args):
+    """Only reviewed host metadata. Team, worktree and dispatch aliases use the ordinary bridge."""
+    import re
+    argv=list(args)
+    if argv in (["--version"],["--help"]):
+        return argv
+    words=argv[:-1] if argv[-1:]==["--json"] else argv
+    require(words in (["status"],["repo","list"]) or
+            (len(words)==4 and words[:3]==["repo","show","--repo"]
+             and re.fullmatch(r"id:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}",words[3])),
+            "未审核的宿主权限。请使用受管 team、worktree、orchestration 或由 Owner 在宿主核实")
+    return [*argv,"--environment","local"]
 
 
 def full(priv, args):
     with locked() as s:
         r = current(s, priv)
-        require(r["role"]=="od" and args, "只有 Owner 授予的 O_Director 可用完整 Orca")
+        args=host_query(args)
+        od_access(s,r,args[0])
         host = verify(r, True)
         env = host.env.copy()
         env["ORCA_TERMINAL_HANDLE"]=r["term"]
-        s.setdefault("fullCalls",[]).append(dict(actor=r["id"],at=time.time(),
-                                                family=args[0][:48],epoch=r["fullEpoch"]))
         commit(s)
         # Launch under the same lock as the switch. A downgrade blocks the
         # next call immediately, without waiting on a prior native side effect.
@@ -444,10 +507,27 @@ def main(mode, *args):
         else:
             priv, *args = args
             r = current(s, priv)
+            if mode in ("od-begin","od-team"):
+                # The shell strips only the full prefix, before the same allowlist,
+                # per-object gates, quota and original request checks as a normal call.
+                if mode=="od-begin":
+                    require(args and args[0] in ("orchestration","worktree","skills"))
+                    od_access(s,r,args[0])
+                    mode="begin"
+                else:
+                    require(args and args[0] in ("deny","abandon"))
+                    od_access(s,r,"orchestration")
+                    mode="team"
+            if mode=="pinned-reply":
+                return org_mail.pinned_reply(s,r,args)
             if mode=="stop-issue":
-                return org_stop.issue(s,r,*args)
+                print(org_stop.issue(s,r,*args,wire=True))
+                return
             if mode=="stop-check":
-                return org_stop.finish(s,r,args[0])
+                org_stop.finish(s,r,args[0])
+                if args[0]=="supplement":
+                    print(r["stopPlan"]["releaseRequest"])
+                return
             if mode=="end":
                 try:
                     org_mail.finish(s, r, int(args[0]))
@@ -455,11 +535,18 @@ def main(mode, *args):
                     r.setdefault("mailPending", org_mail.PENDING)
                     raise
                 finally:
-                    org_stop.end(s,r)
+                    key=org_stop.end(s,r)
                     r.pop("busy",None)
                     commit(s)
+                    if key:
+                        observed=org_stop.automatic(s,r,key)
+                        print("ccbox: 原请求",key, "已复核退出，原退出码不变" if observed else
+                              "仍待核。请 orca team stop-check "+key+"，禁止重发",file=sys.stderr)
                 return
             if mode=="begin":
+                if args[:2] in (["orchestration","worker-stop"],["orchestration","worker-release"],
+                                 ["orchestration","worker-start"],["orchestration","worker-keep-open"]):
+                    org_stop.automatic(s,r)
                 return gate(s, r, args)
             if mode=="team" and args[:1]==["guide"]:
                 # A help lookup must not reap stale sessions, deliver notices
@@ -468,7 +555,9 @@ def main(mode, *args):
                 verify(r, True)
                 print(json.dumps(guide(r, args[1:]), ensure_ascii=False))
                 return
-            stale(s)
+            if mode!="team" or args[:1] not in (["me"],["list"],["audit"],["receipt"],["model"],
+                                                ["direct-check"],["stop-check"],["stop-release"],["deny-check"],["abandon-check"]):
+                stale(s)
             host = verify(r, True)
             if mode=="runs":
                 require(r["role"]!="worker" and r.get("busy"))
@@ -478,13 +567,28 @@ def main(mode, *args):
                 print(json.dumps(dict(ok=True,result=dict(runs=runs,nextCursor=page.get("nextCursor")))))
                 return
             require(mode=="team")
-            org_stop.require_free(r,reviewing=args[:1]==["continue-check"])
+            readonly=args[:1] in (["me"],["list"],["audit"],["receipt"]) or args==["inbox","--peek"]
+            if not readonly:
+                if args[:1] in (["continue"],["review"],["direct"],["start"]):
+                    org_stop.automatic(s,r)
+                scoped=args[:1] in (["continue"],["continue-check"],["review"],["direct"],["direct-check"],
+                                     ["stop-check"],["stop-release"],["model"],["send"],["reply"],["deny"],["deny-check"],
+                                     ["abandon"],["abandon-check"])
+                org_stop.require_free(r,scoped=scoped,reviewing=args[:1]==["continue-check"])
+            if args[:2]==["model","start-check"]:
+                import model_start
+                require(len(args) in (2,3),"用法 orca team model start-check [原请求号]")
+                print(json.dumps(model_start.review(s,r,host,*args[2:]),ensure_ascii=False))
+                return
             if args[:1]==["mail-check"]:
+                require(not r.get("abandonFence"),"撤派或结果待核，禁止收发")
                 sys.stdout.buffer.write(org_mail.reconcile(s,r,host,*args[1:]))
                 return
-            if args[:1] not in (["me"],["inbox"],["list"],["audit"],["receipt"]):
+            if args[:1] not in (["me"],["inbox"],["list"],["audit"],["receipt"],["stop-check"]):
                 eligible(s,r)
             result = operate(s, r["id"], args)
+            if args[:1]==["inbox"]:
+                print("ccbox: 此处仅列职级通知、独立任务和旧信。原生正文请用 orca orchestration check",file=sys.stderr)
         print(json.dumps(result,ensure_ascii=False))
 
 

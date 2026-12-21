@@ -103,6 +103,57 @@ class Handoff(unittest.TestCase):
         with self.assertRaises(Refused):
             self.grant.receipt(receipt)
 
+    def selected(self, *, extra=True, conflict=False):
+        import model_choices
+        import model_start
+        import worktree_dispatch
+        term = self.binding["terminal"]
+        checkout = dict(id="catalog", instanceId="one", path=str(self.catalog))
+        self.host.env.update(CCBOX_CAPTURE_LAUNCH="1", ORCA_TERMINAL_HANDLE=term)
+        self.ids.side_effect = ["a"*64, "", "b"*64, "a"*64]
+        flags = ["-c", "shell_environment_policy.set.ORCA_TERMINAL_HANDLE='term_pool'",
+                 "-m", "other" if conflict else "test", "-c", "model_reasoning_effort=high"]
+        selector = dict(model="test",effort="high",control="session")
+        request = dict(model="test",effort="high",agent="codex")
+        _,_,native = grants.pending.return_value
+        native["worker"]["startOptions"]=dict(launch=dict(requested=request,effective=request))
+        grant = self.grant = grants.Grant(
+            self.host,[["rw",str(self.runs)]] if extra else [],selector)
+        opts={"--agent":"codex","--model":"test","--effort":"high","--worktree":"identity:wt2:local:one"}
+        payload = b"\0".join(v.encode() for v in ["test", "1", "on", "0", *flags, ""])
+        script = ("import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:-2],input="+repr(payload)+").returncode)")
+        command = [sys.executable,"-IB","-c",script,*self.command]
+        with patch.object(worktree_dispatch,"checkout_identity",return_value=checkout), \
+                patch.object(model_start,"reserve") as claim, patch.object(model_choices,"preflight") as check:
+            result = grant.run(command,opts,checkout,8)
+            claim.assert_called_once_with(self.host,grant.id,opts,checkout)
+            self.assertTrue(grant.submitted)
+        if conflict:
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(self.gate.called or check.called or grant.approved or result.stdout)
+            return
+        self.assertEqual(result.returncode,0,result.stderr)
+        selected,*mounts=result.stdout.decode().splitlines()
+        self.assertEqual(selected,grant.id+"/session")
+        self.assertEqual(mounts,[bind(self.catalog),bind(self.host.project,True)]+([bind(self.runs)] if extra else []))
+        self.assertEqual(json.loads(claim_path(self.host.store,term).read_bytes())["checkout"],checkout)
+        launch=json.loads((self.worker/"mounts.json").read_bytes())
+        self.assertEqual(launch["recovery"]["selection"],selector)
+        self.assertEqual(launch["recovery"]["delegated"],[["rw",str(self.runs)]] if extra else [])
+        self.assertEqual(check.call_args.args[-1],"session")
+        self.assertEqual(check.call_args.args[1],dict(cid="b"*64))
+        self.assertEqual(self.gate.call_count,1)
+        self.assertEqual(grant.approved["selection"],selector)
+
+    def test_selected_codex_with_explicit_grant(self):
+        self.selected()
+
+    def test_selected_codex_adds_no_unrequested_grants(self):
+        self.selected(extra=False)
+
+    def test_selected_conflict_never_opens_worker_gate(self):
+        self.selected(conflict=True)
+
     def test_concurrent_other_session_does_not_claim(self):
         self.offer["terminal"] = "term_other"
         self.assertIsNone(self.connect())

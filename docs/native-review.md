@@ -1,0 +1,55 @@
+# 原生能力与权限核对
+
+## 开发顺序
+
+1. 从实际操作和参数看副作用。先核对当前 Orca 原生命令、回执、无副作用拒绝和超时表现。优先用原生接口。先尝试缩小目标、约束参数、核对归属与结果，必要时才补本地行为。
+2. 用宿主记录辨认当前职级、任命及授权关系。按操作核实项目、工作树、运行时、终端、会话、Run、消费代数、Task、Dispatch、容器、状态和留用策略。区分指挥权、通信关系和 Owner 明示的特权。相同职级、目录、名称、旧关系或端口均不能代替授权。
+3. 从 shim、原生转发、team、工作树、显式 OD full、程序调用和恢复路径核对相同策略。先处理别名、隐式目标、重放、跨运行时和组合选项。命令已知不意味着新增参数或能力获准。未知权限拒绝，其他已验证操作保持可用。
+4. 只读、收取或确认、普通通信、唤醒、中断、开单与续单、交付与审核、树管理、停单、释放、撤派、拒绝、批准、宿主操作分别判断。在宿主锁内执行前再次验证，只调用一次对应操作。保留原生关键回执和失败原因。结果未知时只查原请求。不要转走另一通道、盲目重发或主动清理关联不明的资源。
+5. 原生业务结果由 Orca 维护，隔离、Git 保护、职级、目录授权与撤权、必要的请求关联和补偿证据由 ccbox 维护。普通通信交给原生正文、check 和 reply。已合法投递即视为可能知悉，撤权不追删旧信。新发送、回复和执行检查当前权限。禁止让旧信进入别的派发、隐式开启新任务或仅凭已收取认定已执行。
+
+## 代码评审记录
+
+每次评审都写出下列五项的结论。无例外时也要说明核对了哪些入口。
+
+- 能否原生直用，是否仍有多余封装或限制。写明版本、客户端、真实目标和副作用。
+- 不同入口是否一致。列出成功、越权、撤权、未知选项、晚到或重复请求，以及拒绝后合法收尾的用例。
+- 权威结果在哪里。列出新增持久字段的必要性、查看者、保存期和清理条件，避免复制正文与密钥。
+- 如需例外，给出原生反例、最小范围、为何轻量办法不足、退出条件和测试。单个异常不得拖住无关任务。
+- 如何识别升级差异、复验并退役补缺逻辑。迁移期间只走一条发送路径，旧记录保持可复核，说明撤回变更的界限。
+
+## 1.4.313 受管能力对照
+
+表中“各端”指经桥启动的 Claude Code、Codex、Antigravity 与 Cursor。原生命令都由宿主在已核实的本地运行时执行。表中样例是验收入口，不承诺登录账号具有特定模型权限。
+
+| 操作与可用对象 | 原生行为与桥入口 | 授权与处理方式 | 反例、复验及可退役条件 |
+| --- | --- | --- | --- |
+| 各端查询、消费 | `run-current`、`check --peek`、`check`、`--all`、`inbox` | 第一个查归属，预览不消费。实际收取用当前终端或本届 Run。完整页和消费代数由宿主检查。原生 inbox 仅在授权目标内取读标记 | `test_org_mail_recovery` 覆盖满页、漏行及换届。上游给出完整页及不可重放消费回执后可简化补核 |
+| 各端普通正文、提问及回复 | `team send SID BODY KEY` → 原生 question。原生 `check`、`reply`，可用 `team reply SID MSG BODY KEY`。默认上行仍用 `ask`、`send` | 通信关系和实际终端实例同时成立。优先本人 Run，其次当前派发，再选未绑定的原终端。原函仅存在原生邮箱。历史信件不转投。明确 transfer-mail 只授接任者该邮箱及受限回答权 | 独立原生场景 authorized、原生场景 direct、`test_org_direct`。撤权不保证原收件人看不到旧信，旧信不能授予新权限。旧信收完并备份核实后才可退役兼容读取 |
+| 各端通知、唤醒和在途收尾 | `team direct` → `send --type question`，模式可选 `notice`、`immediate`、`handover`、`interrupt`。专属 Codex 还可选 `codex-interrupt` | 直属当前派发。忙时立即送达被拒不补发。原生中断可能只投普通信。父员工已有下级 Run 时用可核实的本人邮箱。只有明确交接才要求 `team acknowledge`，不代员工完成或停单 | 独立原生场景 delivery、原生场景 late、`direct`。迟到 status 能开新任务，故禁任意地址。上游支持绑定原派发且拒绝追单的原子控制后，重新评估 question 与私有轮次中断 |
+| 各端派工、工作树与会话 | 原生 `worker-start`、`worktree create/set`，另有独立 `team start` | 主管按项目和实例授权。禁止代输、setup、跨机器和随意路径。派工时逐条显式授权实际可用目录。独立入口仅新建受管会话 | `test_org_host`、工作树及挂载回归。原生能验证启动器、完整挂载、Git 双向指针后才可替换这些检查 |
+| 选择与接续 | 原生启动参数、`team model`、`team continue` | 直属主管按 SID 操作。隔级只能提议。Codex 私有会话控制另核后台与真实下一轮。留任精准派发的 Codex 和 Claude 可按原会话证据接续 | `test_org_models`、`test_org_continue`、独立原生场景 renew。仅识别客户端名称不够。原生有按轮控制和同一会话可证实的安全续单后可缩减本地控制 |
+| 各端交付、审核、退回 | `worker_done`、`team review` 经原生任务和依赖 | 直属主管对照源任务、最新派发、员工交付和当前审核。只有正常完整交付才准批准。退回保留原派发记录 | `test_org_release_review`、独立原生场景 review。原生能证明原交付、任期和单次审核关联后再精简本地凭据 |
+| 各端停止和释放 | `worker-stop`、`worker-release`，原请求用 `team stop-check` | 直属逐级执行，核实原终端、完整容器、相关树、子链和留用。单笔冻结。只读复核不重复发，明确已授权而尚未发的附加释放才可单独补齐 | `test_org_stop_scope`、独立原生场景 stop。当原生提供完整子链和实际退出证明，可替换多视图比对 |
+| 限定拒绝 | 原生 `deny` 与 `team deny` 同一入口。仅能识别原生升级提示的 Claude 和 Antigravity | 本届直属待审事件、派发、审批号和原因。仅拒绝一次。缩略输出不作凭证，核对原请求与关闭事件。禁止 approve 与批量操作 | `test_org_approval`、独立原生场景 approval。完整关联回执可替换双证据补核。真实原生提示由合成 Antigravity 产生 |
+| 各端撤派 | 原生 `worker-abandon` 与 `team abandon` 同一入口 | 直属主管显式接受资源保留。未决即冻结原派发。原生撤权不会终止进程。原会话退出后 `abandon-check` 复核原生释放 | `test_org_abandon`、独立原生场景 abandon。上游同步撤销所有相关能力且可证实资源终态后，可缩小本地冻结 |
+| 显式 OD | `full` 仅直达版本、帮助、status、repo list 和按完整 ID 的 repo show。其余受管别名复用原路径 | 限 Owner 明授的在职 OD。跨项目管理仍按职级。未审命令、主机选项、任意终端及新增权限拒绝。原生管理员操作交给 Owner | `test_org_guide`、`test_org_host`。旧版可转发未经审核的命令。只有逐个核实原生操作与范围后再增补 |
+
+### 最少保存与升级检查
+
+- 普通信件仅关联请求号、当时身份、地址、摘要、时间和原生结果。入箱、唤醒、领取、本人回复、执行成功是不同证据。撤权后不得新发、代投或复活失效控制。登记中的角色通知、独立任务报告和旧信继续按原权限处理。
+- 如原生消费已发生而桥末端核验失败，现有 `mail-check` 可在原宿主会话私有目录取回同一份原始回执。此恢复缓存可能含正文，仅原身份和同一代数可取。下次核实正常检查后丢弃，不能用于普通投递或交给新员工。模型和撤派记录保留必要的身份与请求证据，未知结果不自动清除。旧请求和去重摘要随本机登记保留，达到上限前由 Owner 另行安排受控归档。
+- 表中的独立原生场景指版本兼容性证据。自行复核需要单独授权的临时环境。公开包只带离线夹具，不能连接已有运行时取样。用下方本地差异脚本对照，不会更新基线或修改权限。
+
+## Upgrade checks
+
+Prefer a native operation, using the smallest verified target and the same authorization across every entry. Repeat checks before issue under the host lock. For each change record who owns the data, what an acknowledgement proves, failure recovery, test coverage, local metadata retention and the condition for retiring any bridge extension. See [contributor checks](../CONTRIBUTING.md) and [worked examples](team-controls.md).
+
+The offline capability inventory covers selected Orca CLI verbs, aliases, option names and parser modes from version 1.4.313. Its presence grants no privileges. With a trusted local Node.js 22+ runtime, run the following self-check. It does not invoke Orca. The second command takes a separately reviewed, data-only inventory from a compatible release.
+
+```sh
+node tests/native-diff.cjs --self-test
+node tests/native-diff.cjs "$REVIEWED_INVENTORY"
+```
+
+Use the shape of `tests/native-contract.json`. Each key is a command or alias. Its three values are the canonical command, argument mode and space-separated sorted flags. Compare version, added and removed verbs, changed arguments, `needsReview` and `retest`. Treat a nonzero result as requiring attention. Do not feed raw service data or credentials to this file. Recheck runtime ownership, JSON fields, side effects, no-effect rejections, lost receipts, reuse and migration with synthetic traffic on an isolated runtime before supporting a changed capability. Do not enable new rights just because the CLI recognizes them. Unaffected commands keep their existing boundaries.

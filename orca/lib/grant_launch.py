@@ -66,16 +66,18 @@ def main(priv, project, common, term, agent, mode, shim, binary, count, *args):
     if os.environ.get("CCBOX_CAPTURE_LAUNCH") == "1":
         from org_recovery import metadata
         volume, separate, isolation, n, *values = sys.stdin.buffer.read().decode().split("\0")[:-1]
+        origin = os.environ if os.environ.get("ORCA_TERMINAL_HANDLE") == term else None
         launch["recovery"] = metadata(agent, volume, bool(separate), isolation, explicit,
-                                      values[:int(n)], values[int(n):])
+                                      values[:int(n)], values[int(n):], origin=origin)
     ticket = os.environ.get("CCBOX_TEAM_BOOT")
-    result = None
+    result = selection = None
     if ticket:
         from org_spawn import ticket_mounts
         key, mounts = ticket_mounts(Path(ticket), launch, mounts, explicit, priv)
         if "recovery" in launch:
             ticket_data = decode(read(Path(ticket)))
             launch["recovery"]["delegated"] = ticket_data.get("requested", [])
+            selection = ticket_data.get("selection")
     elif mode == "run":
         result = offer(common, dict(launch, mounts=mounts, readonly=explicit))
     if result is not None:
@@ -83,10 +85,18 @@ def main(priv, project, common, term, agent, mode, shim, binary, count, *args):
         require("error" not in result, "本次派发无法确认目录授权")
         if "recovery" in launch:
             launch["recovery"]["delegated"] = [[m,p] for p,m in result["plan"]["paths"].items()]
+        selection = result.get("selection")
         key = result["request"]
         require(str(uuid.UUID(key)) == key)
         mounts = merge(result["plan"], project, mounts, explicit)
         require(mounts == result["mounts"], "启动挂载已变化")
+    channel = None
+    if selection:
+        import model_choices as choices
+        channel = selection.get("control")
+        require(channel is None or (channel == "session" and agent == "codex"))
+        choices.match_launch(launch["recovery"], selection, session=bool(channel))
+        launch["recovery"]["selection"] = selection
     try:
         config = Path(common) / "config"
         if config.is_file() and not config.is_symlink():
@@ -101,7 +111,7 @@ def main(priv, project, common, term, agent, mode, shim, binary, count, *args):
         # this host record it can never grant directories, even if appointed.
         print("ccbox: 未记录可核验的启动挂载，本会话禁用目录委派", file=sys.stderr)
     if result or ticket:
-        print(key, *mounts, sep="\n")
+        print(key + ("/session" if channel else ""), *mounts, sep="\n")
 
 
 if __name__ == "__main__":

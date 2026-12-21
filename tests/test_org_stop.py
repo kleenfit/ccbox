@@ -331,6 +331,37 @@ class OrgStop(unittest.TestCase):
             self.begin(stop.RELEASE)
         self.assertNotIn("stopPlan", self.d)
 
+    def test_settled_renewal_moves_resource_to_unique_proven_descendant(self):
+        w=self.host.add("W","worker","L")
+        first=self.host.workers["dW"]
+        first["worker"]["state"]="succeeded"
+        first["dispatch"]["status"]="completed"
+        final=self.host.workers["dT"]=deepcopy(first)
+        final["dispatch"].update(id="dT",taskId="tT")
+        final["worker"].update(dispatchId="dT",residualResources=[])
+        final["worker"]["effects"][0]["action"]="reused"
+        final["terminalResource"].update(ownerDispatchId="dT",priorOwnerDispatchIds=["dW"])
+        first["terminalResource"]=None
+        first["observation"]["status"]="identity_changed"
+        w["custody"].update(dispatch="dT",owner="dT",task="tT")
+        w["continuedFrom"]=["dW"]
+        w.update(status="closed",lastCloseout=dict(dispatch="dT",release="released"))
+        self.host.exit("dT",state="succeeded")
+        self.begin()
+        for rec,key,bad in ((first["dispatch"],"creatorDispatchId","other"),
+                (first["dispatch"],"processIncarnation","other"),(first["worker"],"state","active"),
+                (final["terminalResource"],"priorOwnerDispatchIds",[]),
+                (final["terminalResource"],"releaseState","retained"),
+                (final["dispatch"],"creatorDispatchId","other"),(w,"continuedFrom",[]),
+                (w,"lastCloseout",{}),(w,"instance","other"),(w,"creator","other"),
+                (first["worker"],"effects",[])):
+            with self.subTest(key=key),patch.dict(rec,{key:bad}),self.assertRaises(Refused):
+                self.issue()
+        self.issue()
+        prior=self.actor["stopPlan"]["descendants"]
+        self.assertEqual(set(prior),{"dW","dT"})
+        self.assertEqual({p["owner"] for p in prior.values()},{"dT"})
+
     def test_continuation_requires_host_lineage_and_original_effects(self):
         first = self.info
         self.did = "dL2"

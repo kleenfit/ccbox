@@ -99,8 +99,8 @@ call() {
   if [ "$1" = team ] && [ "${2:-}" = guide ]; then
     guide_hint="无法核实身份。可查看镜像内的 /opt/ccbox/guide.md（若有），仅处理已获准的本地业务。"
     case "$#:${3:-}" in
-      2:|3:worker|3:leader|3:director|3:worktree|3:recovery) ;;
-      *) err '用法 orca team guide [worker|leader|director|worktree|recovery]'; exit 126 ;;
+      2:|3:worker|3:leader|3:director|3:worktree|3:recovery|3:model|3:control) ;;
+      *) err '用法 orca team guide [worker|leader|director|worktree|recovery|model|control]'; exit 126 ;;
     esac
   fi
 

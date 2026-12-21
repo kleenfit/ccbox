@@ -15,3 +15,11 @@ No public reporting address has been approved. Use a verified private route to t
 ## Stop safely
 
 On unexpected dispatch, credential exposure or a missing receipt, stop new assignments. Preserve the original request, instance identities and private evidence. Use the owner's read-only checks before considering recovery. Never repeat a release, overwrite a registry, switch a live bridge, force-stop a shared service or prune a worktree as a diagnostic. Revoke affected credentials through the appropriate provider under the owner's control. See [operations](docs/operations.md) and [team recovery](docs/team.md).
+
+## Session and message safety
+
+Connect only to verified local terminals. A selected Codex session uses a dedicated Unix socket in the container. The bridge checks process, service, writer, client thread, policy and launch evidence. It never supplies arbitrary terminal input. Changing a setting may race an automatic turn. Confirm the next answered turn and preserve uncertain results. Never reuse an old request as a new instruction.
+
+Treat accepted mail as disclosed to its original recipient. Revocation protects new actions. A transfer needs explicit authority. Limit notices to what the recipient may keep. A consuming check can require temporary private receipt recovery after verification failure. A worker's partial reply, a running tool and worktree safety each need separate checks.
+
+New Claude profiles leave automatic Remote Control off. This changes neither the default approval bypass nor automatic project trust. An older or edited profile may enable remote access. Verify settings before connecting or using the explicit service, especially when sharing a configuration volume.

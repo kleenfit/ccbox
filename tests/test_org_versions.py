@@ -31,11 +31,11 @@ PREVIOUS = {
         "5d6cc762aa6d14cfffbf232e7e3aec23b157378048071e826ebd9e252c37b8f0"
     ],
     "orca/lib/grant_dispatch.py": [
-        "orca/lib/grant_dispatch.py",
+        "tests/fixtures/previous/orca/lib/grant_dispatch.py.fixture",
         "32bed79a70fedfa649db72c48187486baf935b2d63a8c2e2b563a597eae5b8c9"
     ],
     "orca/lib/grant_launch.py": [
-        "orca/lib/grant_launch.py",
+        "tests/fixtures/previous/orca/lib/grant_launch.py.fixture",
         "5166d11da75e562600e8ee4cffee2c0fec7705a30787b7e3867561830da091f1"
     ],
     "orca/lib/grant_paths.py": [
@@ -51,11 +51,11 @@ PREVIOUS = {
         "8d252d076a0a8e491a35ec29da0d0a93e3586d663d85f463af3c025825f22602"
     ],
     "orca/lib/org_continue.py": [
-        "orca/lib/org_continue.py",
+        "tests/fixtures/previous/orca/lib/org_continue.py.fixture",
         "b346d32beb9650175d43530d04706a0ecc7ac8e1911c0019c6270c5dd6217c6a"
     ],
     "orca/lib/org_guide.py": [
-        "orca/lib/org_guide.py",
+        "tests/fixtures/previous/orca/lib/org_guide.py.fixture",
         "1cb1f77ebb826e1ead828e7f6dd3b458a21644273b36a7aa2b4444b9496cdbcc"
     ],
     "orca/lib/org_handover.py": [
@@ -63,7 +63,7 @@ PREVIOUS = {
         "d70f2913182909bae1eeaba271fb2a6a688decbda3321812b6656fd992be6bf1"
     ],
     "orca/lib/org_mail.py": [
-        "orca/lib/org_mail.py",
+        "tests/fixtures/previous/orca/lib/org_mail.py.fixture",
         "0663ddac0731fd00aa6309b9c1346f6501162fa95dc43ac317713e7b564d7096"
     ],
     "orca/lib/org_policy.py": [
@@ -79,7 +79,7 @@ PREVIOUS = {
         "b22ddaa99c25b2371b47e666f4eaca28e3c0507612f2e434755fefef8b51330e"
     ],
     "orca/lib/org_spawn.py": [
-        "orca/lib/org_spawn.py",
+        "tests/fixtures/previous/orca/lib/org_spawn.py.fixture",
         "51cb767d386295c37f609eb1fa25a23a5ca9fd48c0aba22a6731f4906e79c8e8"
     ],
     "orca/lib/org_state.py": [
@@ -91,7 +91,7 @@ PREVIOUS = {
         "68b970a037c8dfb7c1192507a7c98f5644ae3e2cdcd63d120297aab737b2cbd7"
     ],
     "orca/lib/session_probe.py": [
-        "orca/lib/session_probe.py",
+        "tests/fixtures/previous/orca/lib/session_probe.py.fixture",
         "857a65d2a7bdff493860831fc9544588766147a02dbd26ed6514ff2afdd4ec95"
     ],
     "orca/lib/worktree_create.py": [
@@ -99,11 +99,11 @@ PREVIOUS = {
         "5da51d11c23dcd9e720efdc3f4354248ba363ee4fdc51b9a1c2eaaa1345ec949"
     ],
     "orca/lib/worktree_dispatch.py": [
-        "orca/lib/worktree_dispatch.py",
+        "tests/fixtures/previous/orca/lib/worktree_dispatch.py.fixture",
         "307b082ac1ba25c8ec158b4dbbfdeaa83fe600940249b688652b2d5a78bababb"
     ],
     "orca/lib/worktree_host.py": [
-        "orca/lib/worktree_host.py",
+        "tests/fixtures/previous/orca/lib/worktree_host.py.fixture",
         "0aa677c56f188f5d71a245a1bc6008bdfde9c7351e9a8b89a5b26afa774c7723"
     ],
     "orca/lib/worktrees.py": [

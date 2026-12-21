@@ -12,16 +12,17 @@ sys.path.append(str(Path(__file__).resolve().parent))
 from grant_dispatch import inspect, cid_for
 from grant_paths import plan, merge
 import org_policy as policy
+import model_choices as models
 from org_state import ROOT, Local, identity, public, record, store, verify, commit
 from worktree_host import Host, decode, directory, read, require, save, selector, token
 from worktree_dispatch import (LABELS, docker, idle, containers, registry, overlaps,
                                checkout_identity, check_previous)
 
 
-def parse(args):
+def parse(args, profiles=None):
     opts, grants = {}, []
     keys = ("--request", "--agent", "--worktree", "--role", "--spec", "--model", "--effort",
-            "--codex-isolation")
+            "--codex-isolation", "--model-control")
     access = {"-w": "rw", "--rw": "rw", "-r": "ro", "--ro": "ro"}
     require(len(args) % 2 == 0)
     for key, value in zip(args[::2], args[1::2]):
@@ -43,22 +44,14 @@ def parse(args):
     value = opts.get("--worktree", "")
     require(value.startswith("identity:wt2:local:") or re.fullmatch(r"(id:)?[\w-]+::/.+", value),
             "独立启动仅接受已有本地工作树的完整 ID 或 selector")
-    if "--model" in opts:
-        require(re.fullmatch(r"[A-Za-z0-9_.:/@\[\]-]{1,120}", opts["--model"]), "模型编号无效")
-    if "--effort" in opts:
-        require("--model" in opts and opts["--effort"] in ("low","medium","high","xhigh","max")
-                and opts["--agent"] in ("claude", "codex"), "该客户端或模型未确认支持此 effort")
+    if any(k in opts for k in models.SELECT):
+        pins = models.profile(opts["--agent"], (profiles or {}).get(opts["--agent"], []))
+        models.selected(opts, default=pins.get("model"))
     return opts, grants
 
 
 def argv(opts, profile):
-    agent = opts["--agent"]
-    args = list(profile)
-    if "--model" in opts:
-        args.extend(["--model", opts["--model"]])
-    if "--effort" in opts:
-        eff = opts["--effort"]
-        args.extend(["-c", f'model_reasoning_effort="{eff}"'] if agent == "codex" else ["--effort", eff])
+    args = models.independent(opts, profile)
     args.append("独立任务。先核对当前任职和本单，按独立任务流程交付一次。\n" + opts["--spec"])
     return args
 
@@ -142,7 +135,8 @@ def boot(path):
 
 def start(s, actor, args):
     row = s["sessions"][actor]
-    opts, requests = parse(args)
+    opts, requests = parse(args, s["profiles"])
+    client_args = argv(opts, s["profiles"].get(opts["--agent"], []))
     role = opts.get("--role", "worker")
     require(policy.ROLES.index(row["role"]) > policy.ROLES.index(role), "只能创建下级")
     require(not row["native"] and not row.get("pending"), "请先完成交接")
@@ -152,6 +146,14 @@ def start(s, actor, args):
     require(sum(r["at"] > time.time()-600 and r["actor"] == actor for r in s["starts"].values()) < 6,
             "十分钟内最多独立启动六次")
     agent = opts["--agent"]
+    selection = None
+    if any(k in opts for k in models.SELECT):
+        from org_recovery import metadata
+        rec = metadata(agent, "", False, "", [], [], client_args)
+        selection = dict(model=opts.get("--model"), effort=opts.get("--effort"),
+                         control=opts.get("--model-control"))
+        models.match_launch(rec, selection, session=bool(selection["control"]))
+        models.preflight(host, row, agent, rec, selection["control"])
     leader = launch_data(row["priv"])
     grant = plan(leader["snapshot"], requests) if requests else None
     checks = {p: "ro" for p in grant["guards"]} if grant else {}
@@ -160,15 +162,18 @@ def start(s, actor, args):
     physical = inspect(host, row["cid"], leader, checks, leader_source=True)
     place = Placement(row, opts["--worktree"])
     tree = place.target
+    if s.get("abandonRequests"):
+        from org_fences import available
+        available(s,row,tree["id"])
     require(not any(t["state"] == "pending" and t["tree"] == tree["instanceId"]
                     for t in s["starts"].values()), "原启动未确认，请先由宿主核验")
-    return launch(s, row, key, place, agent, argv(opts, s["profiles"].get(agent, [])),
+    return launch(s, row, key, place, agent, client_args,
                   role, bool(os.environ.get("CCBOX_TEAM_ISOLATED")), opts.get("--codex-isolation"),
-                  requests, grant, checks, (host, leader, physical))
+                  requests, grant, checks, (host, leader, physical), selection=selection)
 
 
 def launch(s, row, key, place, agent, args, role, separate, isolation, requests, grant, checks,
-           delegation=None):
+           delegation=None, *, selection=None):
     # Both flows use the same private ticket and actual Docker gate. Only
     # a current verified delegator may confer grants or management rights.
     tree = place.target
@@ -178,6 +183,8 @@ def launch(s, row, key, place, agent, args, role, separate, isolation, requests,
     claim = path.with_suffix(".claim")
     operation = dict(id=uid, actor=actor, at=time.time(), state="pending", tree=tree["instanceId"],
                      requested=requests, agent=agent, role=role)
+    if selection:
+        operation["selection"] = selection
     s["starts"][key] = operation
     commit(s)
     # Never put the agent, model, spec, grants or a caller-specified command in the shell.
@@ -199,7 +206,7 @@ def launch(s, row, key, place, agent, args, role, separate, isolation, requests,
             host = place
         env = {k:host.env[k] for k in names if k in host.env}
         save(path, dict(id=uid, agent=agent, args=args, requested=requests,
-                        codexIsolation=isolation,
+                        codexIsolation=isolation, selection=selection,
                         term=handle, root=str(ROOT), tree=tree, common=str(place.common),
                         isolated=separate, env=env,
                         plan=grant, expires=time.time()+24))
@@ -216,6 +223,10 @@ def launch(s, row, key, place, agent, args, role, separate, isolation, requests,
                 and new["worktree"] == tree["instanceId"] and new["branch"] == tree["branch"]
                 and (new["device"],new["inode"]) == (tree["dev"],tree["ino"])
                 and containers(place, tree) == [new["cid"]] and cid_for(place, handle) == new["cid"])
+        if selection:
+            require(new["recovery"]["selection"] == selection, "启动选型证据不一致")
+            models.match_launch(new["recovery"], selection, session=bool(selection["control"]))
+            models.preflight(place, new, agent, new["recovery"], selection["control"])
         place.refresh()
         require(place.rows[place.tree]["head"] == place.original_head and
                 checkout_identity(place, place.tree) == tree)

@@ -70,12 +70,55 @@ class FixedTeam(unittest.TestCase):
     def call(self, *args):
         if args[:3] == ("orchestration", "run-current", "--from"):
             return dict(run=self.runs.get(args[3]))
-        if args == ("orchestration", "worker-show", "--dispatch", "ctx_L", "--full"):
+        if args == ("orchestration", "worker-show", "--dispatch", self.info["dispatch"]["id"], "--full"):
             return deepcopy(self.info)
         raise AssertionError(args)
 
     def appoint(self):
         return db.change(self.s, "D", "L", "leader")
+
+    def test_older_sibling_stop_does_not_revoke_fixed_leader_on_separate_tree(self):
+        self.appoint()
+        other=self.add("A","worker","D",managerEpoch=self.d["epoch"],custody=dict(
+            dispatch="ctx_A",run="run_D",task="task_A",owner="ctx_A",coordinator="term_D",generation=1))
+        policy.change(self.s,"D","A","leader",fixed=dict(dispatch="ctx_A",resource="res_A",
+                      managerEpoch=self.d["epoch"]))
+        self.assertEqual(other["role"],"leader")
+        other["busy"]=other["stopFence"]="wait"
+        self.d["stopPlan"]=dict(id="wait",target="A",phase="unknown",cid=other["cid"],
+            actorEpoch=self.d["epoch"],binding=dict(dispatch="ctx_A",run="run_D",task="task_A",
+            resource="res_A",prior=[],**{k:other[k] for k in ("tree","term","instance","runtime")}))
+        self.runs["term_L"]=dict(id="run_L",legacy=0,coordinator_handle="term_L",consumer_generation=1)
+        self.l["reader"]=mail.proof(self.l,self.runs["term_L"])
+        worker=self.add("W","worker","L",custody=dict(dispatch="ctx_W",task="task_W",run="run_L"))
+        db.eligible(self.s,self.l)
+        self.assertEqual(mail.authorize(self.s,self.l,self,"run_L")["id"],"run_L")
+        self.assertTrue(policy.can_manage(self.s,"L","W"))
+        with patch.dict(self.l,tree=other["tree"]),self.assertRaises(Refused):
+            db.eligible(self.s,self.l)
+        with patch.dict(other,cid="different"),self.assertRaises(Refused):
+            db.eligible(self.s,self.l)
+        # The sibling's employee can still deliver. Its manager can then
+        # report upstream after its own employee has actually closed.
+        args=lambda letter:["orchestration","send","--type","worker_done","--task-id","task_"+letter,
+                            "--dispatch-id","ctx_"+letter,"--body","delivered"]
+        with patch.object(mail,"clear_inbox") as empty:
+            item=deepcopy(self.info)
+            item["dispatch"].update(id="ctx_W",runId="run_L",taskId="task_W",creatorDispatchId="ctx_L",
+                                    processIncarnation="pty:W",assigneeHandle="term_W")
+            item["worker"].update(dispatchId="ctx_W")
+            item["terminalResource"].update(ownerDispatchId="ctx_W",endpointIncarnation="pty:W",
+                                             terminalHandle="term_W")
+            with patch.dict(self.info,item):
+                mail.begin(self.s,worker,self,args("W"))
+            self.assertEqual(worker.pop("recordReceipt"),"send")
+            self.assertRaises(Refused,mail.begin,self.s,self.l,self,args("L"))
+            worker["status"]="closed"
+            db.eligible(self.s,self.l)
+            mail.begin(self.s,self.l,self,args("L"))
+            self.assertEqual(self.l.pop("recordReceipt"),"send")
+            self.assertEqual(empty.call_count,2)
+        self.assertEqual(other["stopFence"],"wait")
 
     def test_fixed_appointment_preserves_native_binding_and_distinct_runs(self):
         original = deepcopy(self.l["custody"])

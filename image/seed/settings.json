@@ -3,7 +3,7 @@
   "permissions": {
     "defaultMode": "bypassPermissions"
   },
-  "remoteControlAtStartup": true,
+  "remoteControlAtStartup": false,
   "agentPushNotifEnabled": true,
   "tui": "fullscreen",
   "theme": "auto"

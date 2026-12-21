@@ -22,7 +22,7 @@ import org_state as db
 from worktree_host import Refused
 
 
-USAGE = "orca team guide [worker|leader|director|worktree|recovery]"
+USAGE = "orca team guide [worker|leader|director|worktree|recovery|model|control]"
 INVALID = (("unknown",), ("",), ("worker", "director"), ("../PRIVATE",),
            ("--body-file", "-"), ("--spec-file=PRIVATE",), ("--note-file", "PRIVATE"),
            ("worker\n",), ("$(touch PRIVATE)",))
@@ -108,7 +108,7 @@ class Guide(unittest.TestCase):
                     self.assertIn("宿主桥实时核验", page)
 
     def test_me_fields_explained_once_on_every_page(self):
-        for topic in ((), ("worker",), ("leader",), ("director",), ("worktree",), ("recovery",)):
+        for topic in ((), ("worker",), ("leader",), ("director",), ("worktree",), ("recovery",), ("model",), ("control",)):
             with self.subTest(topic=topic):
                 page = self.query(*topic)
                 self.assertEqual(page.count("orca team me 的会话字段"), 1)
@@ -196,6 +196,15 @@ class Guide(unittest.TestCase):
         for item in ("worker-start", "--worktree", "-w ", "runs", "-r ", "extraMounts",
                      "team review", "team continue", "worker-release"):
             self.assertIn(item, leader)
+        self.assertIn("Claude",leader)
+        model = self.query("model")
+        for item in ("team model list","--model-control session","start-check","--retry-of","awaiting_turn","原树新会话"):
+            self.assertIn(item,model)
+        control = self.query("control")
+        for item in ("team acknowledge","team direct-check","stop-check","deny-check","--keep-resources",
+                     "不等于已读","撤权后旧信不授权","普通信不能续单"):
+            self.assertIn(item,control)
+        self.assertNotIn("普通消息用 orca team inbox",self.query("worker"))
         worktree = self.query("worktree")
         for item in ("worktree create", "selector", "基点", "占用"):
             self.assertIn(item, worktree)
@@ -258,7 +267,8 @@ class Guide(unittest.TestCase):
 # The fake CLI normally expects a bound handle even for unbound identity reads.
 MANAGED = r"""#!/bin/bash
 set -eu
-case "$1 $2" in
+case "$1 ${2:-}" in
+  "--version ") echo fixture-version ;;
   "exec -i")
     rm -f "$LAB/ccbox-orca.guide/lead"
     printf '%s\n' "$LAUNCH" > "$LAB/ccbox-orca.guide/mounts.json"
@@ -304,7 +314,7 @@ class ManagedBridge(Lab):
         self.assertEqual(shell["closingEngine"],"fixture-engine")
         self.assertEqual(shell["shellIdentity"],dict(image="sha256:"+"0"*63+"1",
                                                      containerStart="2024-01-02T03:04:05Z"))
-        for topic in ("leader", "director", "worktree"):
+        for topic in ("leader", "director", "worktree","model","control"):
             reply = self.call("team", "guide", topic, env=env)
             result = json.loads(reply.stdout)
             self.assertEqual((result["role"], result["task"]), ("worker", "none"))
@@ -341,6 +351,32 @@ class ManagedBridge(Lab):
         appoint("worker")
         self.assertEqual(json.loads(self.call("team", "guide").stdout)["role"], "worker")
         self.assertNotIn(org_continue.SCOPE, self.call("team", "continue", code=126).stderr)
+
+    def test_od_aliases_share_authority_and_reject_unknown_capability(self):
+        sid=json.loads(self.call("team","me").stdout)["id"]
+        def appoint(role):
+            with patch.dict(os.environ,self.env,clear=True), db.locked() as s:
+                db.change(s,None,sid,role)
+        self.call("full","--version",code=126)
+        appoint("od")
+        self.assertEqual(self.call("full","--version").stdout.strip(),"fixture-version")
+        self.assertEqual(self.call("worktree","list").stdout,self.call("full","worktree","list").stdout)
+        for argv in (("orchestration","approve","--dispatch","ctx_X"),
+                     ("orchestration","worker-abandon","--dispatch","ctx_X"),
+                     ("orchestration","deny","--all"),
+                     ("orchestration","worker-start","--agent","codex","--terminal","term_X"),
+                     ("worktree","rm","--force"),("worktree","create","--future-power")):
+            for prefix in ((),("full",)):
+                self.call(*prefix,*argv,code=126)
+        for argv in (("terminal","send","--text","text"),("future",),("status","--host","r")):
+            self.call("full",*argv,code=126)
+        self.assertFalse(any(c[:2] in (["terminal","send"],["worktree","rm"],["worktree","create"],
+                ["orchestration","worker-start"],["orchestration","approve"],["orchestration","worker-abandon"],
+                ["orchestration","deny"]) for c in self.calls()))
+        appoint("director")
+        self.call("full","--version",code=126)
+        self.call("full","worktree","list",code=126)
+        self.call("worktree","list")
 
     def test_forged_file_token_is_rejected_before_materializing(self):
         relay = Path(self.env["CCBOX_ORCA_DIR"])

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT / "orca/lib"))
 import org_state as db
 import org_policy as policy
+import legacy_mail
 import org_cli as cli
 import org_spawn as spawn
 from worktree_host import Refused
@@ -40,6 +41,34 @@ class Host(unittest.TestCase):
         (priv/"cid").write_text(row["cid"])
         (priv/"pid").write_text(str(row["pid"]))
         return db.record(self.s,row,manager)
+
+    def test_full_does_not_turn_unreviewed_permissions_into_native_calls(self):
+        r=self.add("a","od")
+        host=Mock(bin="/fixture/bin/orca",project=str(self.home),env={})
+        with patch.object(cli,"current",return_value=r),patch.object(cli,"verify",return_value=host), \
+             patch.object(cli.subprocess,"Popen") as proc:
+            proc.return_value.wait.return_value=0
+            for argv in (["future-write"],["status","--new-permission"],["--help","--exec","x"],
+                         ["repo","list","--environment","elsewhere"],["terminal","send","--text","x"],
+                         ["orchestration","approve"],["worktree","rm","--force"],
+                         ["orchestration","worker-start","--terminal","term_other"],
+                         ["repo","show","--repo","path:/other"]):
+                with self.subTest(args=argv):
+                    self.assertRaises(Refused,cli.full,r["priv"],argv)
+            proc.assert_not_called()
+            for argv in (["--version"],["status","--json"],["repo","list"],["repo","show","--repo","id:repo1"]):
+                self.assertEqual(cli.full(r["priv"],argv),0)
+                called=proc.call_args.args[0]
+                self.assertEqual(called[0],host.bin)
+                self.assertEqual(called[1:],argv if argv==["--version"] else [*argv,"--environment","local"])
+            for changes in (dict(role="director"),dict(status="lost"),dict(transfer=True),
+                            dict(pending=True),dict(fullEpoch=None),dict(abandonFence="q")):
+                with patch.dict(r,changes):
+                    self.assertRaises(Refused,cli.full,r["priv"],["--version"])
+            self.assertEqual(proc.call_count,4)
+            with db.locked() as state:
+                self.assertEqual(len(state["fullCalls"]),4)
+                self.assertNotIn("repo1",str(state["fullCalls"]))
 
     def test_defaults_for_all_agents_never_ambient(self):
         opts = db.DEFAULTS.copy()
@@ -212,6 +241,28 @@ class Host(unittest.TestCase):
         with patch.dict(os.environ, {"CCBOX_ORCA_LEAD_AGENTS": "claude"}),self.assertRaises(Refused):
             spawn.parse(base+["--agent","codex"])
 
+    def test_session_choice_profile_conflicts_and_explicit_effort(self):
+        base=["--request","t1","--worktree","identity:wt2:local:one","--spec","one"]
+        extra=["--agent","codex","--model-control","session"]
+        flags=["--model","test-v1","--effort","high"]
+        opts,_=spawn.parse(base+extra+flags)
+        self.assertEqual(spawn.argv(opts,[])[:-1],["--model","test-v1","-c",'model_reasoning_effort="high"'])
+        for profile in (["-m","test-v1"],["--model=test-v1"],["-c",'model="test"'],
+                        ["--config","model_reasoning_effort=low"],["--remote","unix://test"],
+                        ["--profile","someone"],["-c","model_provider='other'"]):
+            with self.subTest(profile=profile), self.assertRaises(Refused):
+                spawn.argv(opts,profile)
+        profile=["--model","test-v1"]
+        effort,_=spawn.parse(base+extra+flags[2:],{"codex":profile})
+        self.assertEqual(spawn.argv(effort,profile),spawn.argv(opts,[]))
+        for other in (["--agent","cursor","--model-control","session"],
+                      ["--agent","cursor","--model","x","--effort","low"],
+                      extra+["--codex-isolation","off"],extra+["-c","key=val"],
+                      extra+["--model","--sandbox"],extra+["--model","x\ny"],
+                      extra+["--model","a b"],extra+["--model","x","--effort","fast"]):
+            with self.subTest(args=other),self.assertRaises(Refused):
+                spawn.parse(base+other)
+
     def test_native_scope_and_claimed_actor(self):
         row=self.add("d","director")
         with self.assertRaises(Refused):
@@ -227,7 +278,7 @@ class Host(unittest.TestCase):
         self.add("l","leader")
         row = self.add("w","worker","l")
         row.update(native=True, custody=dict(dispatch="ctx"))
-        policy.send(self.s,"w","l","待核验")
+        legacy_mail.send(self.s,"w","l","待核验")
         def verify_peer(r, custody=False):
             if custody and r["native"]:
                 raise Refused("归属已变")

@@ -405,14 +405,18 @@ def check_tasks(host, opts):
     return run_id
 
 
-def check_previous(host, data, tree, run, opts):
+def check_previous(host, data, tree, run, opts, *, verified=None):
     retry = opts.get("--retry-of")
     if retry:
         old = data["workers"].get(retry)
-        require(old and old["tree"] == tree and old["task"] == opts["--task"] and old["run"] == run,
-                "仅可在原树上重试本次派发的原任务")
-        checked, state = observe(host, retry, old, closing=True)
-        require(checked["released"] and state == "failed", "须先确认原派发已失败并释放")
+        if old:
+            require(old["tree"] == tree and old["task"] == opts["--task"] and old["run"] == run,
+                    "仅可在原树上重试本次派发的原任务")
+            checked, state = observe(host, retry, old, closing=True)
+            require(checked["released"] and state == "failed", "须先确认原派发已失败并释放")
+        else:
+            # A child created by its original start has no precise-dispatch record.
+            require(verified == tree,"未确认原派发、退出及原树实例")
     for key, old in data["workers"].items():
         if old["released"] or "successor" in old or not overlaps(old["tree"], tree):
             continue
@@ -429,14 +433,18 @@ def check_previous(host, data, tree, run, opts):
         old["released"] = True
 
 
-def start(host, value, timeout, *args, grants=None):
+def start(host, value, timeout, *args, grants=None, selection=None):
     opts = options(host, args)
     key = host.resolve(value)
     tree = target(host, key)
     data = registry(host)
     require(not any(overlaps(row["tree"], tree) for row in data["pending"].values()), UNCERTAIN)
     run = check_tasks(host, opts)
-    check_previous(host, data, tree, run, opts)
+    verified = None
+    if selection and "--retry-of" in opts:
+        import model_start
+        verified = model_start.precheck(host,dict(opts,**{"--run":run}),tree)
+    check_previous(host, data, tree, run, opts, verified=verified)
     prior = idle(host, tree)
     host.refresh()
     require(target(host, key) == tree, "派发前工作树已变")
@@ -454,10 +462,12 @@ def start(host, value, timeout, *args, grants=None):
                   requested={k:opts.get("--"+k) for k in ("agent","model","effort")},
                   retry=opts.get("--retry-of"), createdAt=time.time())
     grant = None
-    if grants:
+    if grants or selection:
         from grant_dispatch import Grant
         from grant_paths import check_project
-        grant = Grant(host, grants)
+        grant = Grant(host, grants, selection) if selection else Grant(host, grants)
+        if selection:
+            record.update(selection=selection, hasGrants=bool(grants))
         check_project(grant.plan, tree["path"])
         record["grant"] = grant.id
     data["pending"][key] = record
@@ -498,6 +508,14 @@ def start(host, value, timeout, *args, grants=None):
         return 0
     except (Refused, OSError, ValueError, TypeError, KeyError, AttributeError,
             RuntimeError, subprocess.SubprocessError) as exc:
+        if (selection and getattr(grant,"submitted",None) is False
+                and data["pending"].get(key) is record):
+            # Never infer non-submission from the absence of the rate-limit marker.
+            # An uncertain submission keeps the original claim for verification.
+            del data["pending"][key]
+            persist(host,data)
+            print("ccbox: 派发前核验失败，未调用 Orca",str(exc) if isinstance(exc, Refused) else "",file=sys.stderr)
+            return 126
         if grant:
             print("ccbox:", grant.failure or "", "核对 request-show --request " + grant.id, file=sys.stderr)
         print("ccbox:", str(exc) if isinstance(exc, Refused) else "未确认回执", UNCERTAIN, file=sys.stderr)

@@ -136,7 +136,7 @@ cleanup() {
   fi
 }
 remove_private_files() {
-  rm -f "$PRIV/team-ready" "$PRIV/team-id" "$PRIV/team-managed" "$PRIV/team-unread"
+  rm -f "$PRIV/team-ready" "$PRIV/team-id" "$PRIV/team-managed" "$PRIV/team-unread" "$PRIV/team-model"
   rm -f "$PRIV/to" "$PRIV/from" "$PRIV/out" "$PRIV/err" "$PRIV"/f.[0-9]* 2>/dev/null
   rm -f "$PRIV/terminal.json" "$PRIV/release.json" 2>/dev/null
   rm -f "$PRIV/own-w.json" "$PRIV/own-r.json" "$PRIV/main.out" "$PRIV/main.err" 2>/dev/null

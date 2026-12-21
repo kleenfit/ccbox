@@ -28,6 +28,37 @@ def metadata(agent, *args):
 
 
 class RecoveryMetadata(unittest.TestCase):
+    def test_orca_codex_identity_is_not_a_manager_config_channel(self):
+        import model_choices
+        identity={"ORCA_TERMINAL_HANDLE":"term_session","ORCA_USER_DATA_PATH":"/fixture/test data",
+                  "ORCA_PANE_KEY":"id:xyz","ORCA_WORKTREE_ID":"tree::/fixture","ORCA_WORKSPACE_ID":"repo"}
+        prefix="shell_environment_policy.set."
+        args=["-c",prefix+"SSH_CONNECTION=''"]
+        for k,v in identity.items():
+            args += ["-c",prefix+k+"='"+v+"'"]
+        args+=["-c","check_for_update_on_startup=false","-c","disable_paste_burst=true","-m","example",
+               "-c","model_reasoning_effort=high"]
+        def session(argv,source):
+            rec=recovery.metadata("codex",VOLUME,False,"on",[],[],argv,origin=source)
+            model_choices.match_launch(rec,dict(model="example",effort="high"),session=True)
+            return rec
+        rec=session(args,identity)
+        self.assertFalse(rec.get("custom"))
+        self.assertNotIn("fixture",json.dumps(rec))
+        self.assertNotIn("ORCA_",json.dumps(rec))
+        with self.assertRaises(Refused):
+            session(args,None)
+        with self.assertRaises(Refused):
+            session(args,dict(identity,ORCA_TERMINAL_HANDLE="changed"))
+        for extra in ("approval_policy=never","hooks=true","disable_paste_burst=false",
+                      prefix+"OTHER='a'",prefix+"SSH_CONNECTION='remote'",args[1],args[3]):
+            with self.subTest(extra=extra), self.assertRaises(Refused):
+                session([*args,"-c",extra],dict(identity,OTHER="a"))
+        for value in ("value'","a\nkey='on","\x00","\t","","one\rtwo"):
+            modified=[v.replace("term_session",value) for v in args]
+            with self.subTest(value=value), self.assertRaises(Refused):
+                session(modified,dict(identity,ORCA_TERMINAL_HANDLE=value))
+
     def test_redaction_and_safe_codex_resume(self):
         args = ["-c", "check_for_update_on_startup=false", "--model=test-model", "--no-daemon",
                 "-c", 'model_reasoning_effort="high"', "--dangerously-bypass-approvals-and-sandbox",

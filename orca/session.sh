@@ -53,7 +53,7 @@ orca_bridge_stop() {
 }
 
 session_mounts() {
-  local file id bind
+  local file id bind control=""
   [ -n "${GIT_COMMON:-}" ] || return 0
   # Version checks and other non-interactive processes cannot claim a TUI Worker.
   [ "$TTY" = -it ] || return 0
@@ -71,6 +71,12 @@ session_mounts() {
   if [ -s "$ORCA_PRIV/binds" ]; then
     {
       IFS= read -r id || die "缺少委派编号"
+      case "$id" in
+        */session)
+          [ "$AGENT" = codex ] && [ "$1" = run ] || die "独立控制通道仅用于 Codex"
+          control=1
+          id="${id%/session}" ;;
+      esac
       [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || die "委派编号异常"
       MOUNTS=()
       while IFS= read -r bind; do MOUNTS+=(--mount "$bind"); done
@@ -86,6 +92,12 @@ for _ in range(300):
         os.execv("/opt/ccbox/entrypoint.sh",["/opt/ccbox/entrypoint.sh",*sys.argv[2:]])
     time.sleep(.1)
 sys.exit("ccbox: 未收到宿主对目录委派的确认")' "$id")
+    if [ -n "$control" ]; then
+      file="$CCBOX_DIR/orca/lib/codex_session.py"
+      [ -s "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] || die "未核实 Codex 会话启动器"
+      # 由原 entrypoint 安装防火墙、降权并初始化后才执行，绝不挂入宿主服务或代码目录。
+      launch_prefix+=(/usr/bin/python3 -ISB -c "$(<"$file")")
+    fi
   fi
   rm -f "$ORCA_PRIV/binds"
 }

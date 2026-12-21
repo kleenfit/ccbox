@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
   local n="${#ARGS[@]}" i a v k sub rest part role=worker has_agent="" wt="" has_retry="" keep_open=""
-  local start_flags=" " source=""
+  local start_flags=" " source="" selection=""
   OWN_DISPATCH=""
   OWN_SUB=""
   START_KEPT_DEFAULT=""
@@ -218,10 +218,15 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
         esac
         [ "${#v}" -le 64 ] || { DENY="$a 太长了"; return; }
         FINAL+=("$a" "$v") ;;
+      control)
+        [ -n "${TEAM:-}" ] && [ "$v" = session ] ||
+          { DENY="--model-control session 需要本版受管桥"; return; }
+        selection=session ;;  # 宿主票据，绝不向 Orca 透传
       model)
+        if [ -n "${TEAM:-}" ] && [ -z "$selection" ]; then selection=launch; fi
         case "$v" in
           # 模型名原样交给 Orca 和对方的 CLI，这里只挡掉不像模型名的写法；[] 留给 opus[1m] 这类写法
-          ''|*[!]A-Za-z0-9_.:/@[-]*) DENY="$a 的值不像一个模型编号"; return ;;
+          ''|[!A-Za-z0-9_]*|*[!]A-Za-z0-9_.:/@+[-]*) DENY="$a 的值不像一个模型编号"; return ;;
         esac
         [ "${#v}" -le 120 ] || { DENY="$a 太长了"; return; }
         FINAL+=("$a" "$v") ;;
@@ -275,6 +280,7 @@ policy() {   # 读 ARGS[] KIND[]；写 DENY（空 = 放行）、FINAL[]、NOTES
   if [ -n "$WT_SEND" ]; then OWN_SUB=send; OWN_DISPATCH="$WT_SEND"; fi
 
   if [ "$sub" = worker-start ]; then   # 只有领导能走到这里
+    if [ -n "$selection" ]; then WT_GRANTS+=(selection "$selection"); fi
     if [ "${#WT_GRANTS[@]}" -gt 0 ]; then
       [ -z "$WT_REPLAY" ] || { DENY="不能通过 --retry-request 重放委派，请先核对原派发"; return; }
       [ -z "$has_retry" ] || [ -n "$wt" ] || { DENY="委派重试要明确指定 --worktree"; return; }

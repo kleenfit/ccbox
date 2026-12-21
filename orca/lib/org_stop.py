@@ -5,7 +5,11 @@ Release can close bound terminals even for an old number. Neither operation is
 a probe. Never send either to discover what it would have done.
 """
 from pathlib import Path
+import time
 import uuid
+import subprocess
+
+import org_fences as fences
 
 import org_review
 from grant_dispatch import cid_for
@@ -22,9 +26,51 @@ SCOPE = "无法核实完整停止范围，请先由现任主管逐个回收下�
 PENDING = "回收尚未确认，请 Owner 在 Mac 上用 ccbox lead stop-check 复核原主管会话，勿重试"
 
 
-def require_free(row, *, reviewing=False):
-    require(not row.get("stopFence") and not row.get("stopPlan"), PENDING)
+def require_free(row, *, reviewing=False, scoped=False):
+    require(not row.get("stopFence") and (scoped or not fences.plans(row)), PENDING)
     require(reviewing or not row.get("continuing"), "正在续单，原主管请先 team continue-check 复核原请求")
+
+
+def gate_scope(s,actor,host,args):
+    """Extra restriction, never a grant. Every allowed request still goes through the normal policy."""
+    from org_mail import option
+    from worktree_host import Host
+    if (args in (["--help"],["--version"]) or args[:2]==["skills","get"]
+            or (len(args)>1 and args[0]=="worktree" and args[1] in ("list","show"))):
+        return
+    require(len(args)>1 and args[0]=="orchestration",fences.WAIT)
+    sub=args[1]
+    if sub in ("worker-show","worker-read","worker-list","run-list","run-show","run-current",
+               "dispatch-show","task-list","brief","request-show") or args[2:]==["--help"]:
+        return
+    if sub=="check" and "--peek" in args and not set(args).intersection(("--ack","--retry-request","--all")):
+        return
+    if sub in (STOP,RELEASE):
+        return  # plan and issue re-check the exact employee and graph
+    if sub=="worker-keep-open":
+        b=_binding(_show(host,token(option(args,"--dispatch"))))
+        fences.separate(s,actor,_target(s,actor,b))
+        return
+    if sub=="reply":
+        return  # reply_scope binds and fences the exact original sender
+    require(sub in ("worker-start","task-create") and not set(args).intersection(("--for","--retry-request")),
+            fences.WAIT)
+    refs={token(option(args,k)) for k in ("--task","--parent") if k in args}
+    if "--deps" in args:
+        refs.update(org_review.deps(option(args,"--deps")))
+    if refs:
+        rows=org_review.tasks(host,actor,actor["reader"]["id"])
+        fences.dependencies(s,actor,rows,refs)
+    if sub=="worker-start":
+        requested=option(args,"--worktree")
+        require(requested or "--retry-of" not in args,fences.WAIT)
+        tree=actor["tree"]
+        if requested not in (None,"current","new-child"):
+            value=requested if requested.startswith(("id:","identity:wt2:local:")) else "id:"+requested
+            row=host.call("worktree","show","--worktree",value)["worktree"]
+            require(Host.validate(host,row)=="manageable" and value in ("id:"+row["id"],selector(row)),fences.WAIT)
+            tree=row["id"]
+        fences.tree(s,actor,tree,option(args,"--task"),option(args,"--retry-of"))
 
 
 def _show(host, dispatch):
@@ -58,7 +104,48 @@ def _inventory(host):
     raise Refused(SCOPE)
 
 
-def _descendants(host, dispatch, *, expected=None):
+def _settled_owner(s, host, shows, parent, child, info, checked):
+    """1.4.313 moves the only resource to the last explicit continuation.
+
+    A null resource alone says nothing about exit. The same recorded employee,
+    creation edge, native effects, released final resource and exact historical
+    ownership list must agree, even if only the *new* child is seen first.
+    """
+    r = info["terminalResource"]
+    if r is not None and not r.get("priorOwnerDispatchIds") and r["ownerDispatchId"] == child:
+        return info
+    owners = [x for x in shows.values() if x["terminalResource"] and
+              x["terminalResource"]["ownerDispatchId"] == x["dispatch"]["id"] and
+              child in [x["dispatch"]["id"], *x["terminalResource"]["priorOwnerDispatchIds"]]]
+    require(s and len(owners) == 1, SCOPE)
+    final = owners[0]
+    b = _binding(final)
+    require(b["creator"] == parent and b["prior"] and b["runtime"] == host.runtime
+            and all(k in shows and shows[k]["dispatch"]["creatorDispatchId"] == parent
+                    and shows[k]["dispatch"]["status"] == "completed"
+                    and shows[k]["worker"]["state"] == "succeeded" for k in b["prior"]), SCOPE)
+    if b["dispatch"] not in checked:
+        rows = [v for v in s["sessions"].values() if v["runtime"] == b["runtime"]
+                and (v.get("custody") or {}).get("dispatch") == b["dispatch"]]
+        require(len(rows) == 1, SCOPE)
+        row = rows[0]
+        manager = s["sessions"].get(row["creator"])
+        c = row["custody"]
+        done = row.get("lastCloseout") or {}
+        require(manager and (manager.get("custody") or {}).get("dispatch") == parent
+                and row.get("continuedFrom") == b["prior"] and row["native"]
+                and row["status"] in ("closed","lost") and done.get("dispatch") == b["dispatch"]
+                and done.get("release") == final["terminalResource"]["releaseState"] == "released"
+                and final["terminalResource"]["ownershipState"] == "released"
+                and c["coordinator"] == manager["term"] and c["owner"] == b["dispatch"]
+                and c["endpoint"] == row["instance"] and (c["task"],c["run"]) == (b["task"],b["run"])
+                and all(row[k] == b[k] for k in ("term","tree","instance")), SCOPE)
+        _effects(host, final, b)
+        checked.add(b["dispatch"])
+    return final
+
+
+def _descendants(host, dispatch, *, expected=None, s=None):
     workers = _inventory(host)
     require(dispatch in workers and (expected is None or
             workers[dispatch] == (expected["run"], expected["task"])), SCOPE)
@@ -70,7 +157,7 @@ def _descendants(host, dispatch, *, expected=None):
         if d["creatorDispatchId"] is not None:
             edges.setdefault(token(d["creatorDispatchId"]), []).append(did)
             shows[did] = info
-    result, todo = {}, [dispatch]
+    result, todo, checked = {}, [dispatch], set()
     while todo:
         parent = todo.pop()
         for child in edges.get(parent, ()):
@@ -79,11 +166,12 @@ def _descendants(host, dispatch, *, expected=None):
             info = shows[child]
             # A historical handoff is inert only if the final owner, also a
             # descendant, has exited. Never follow that edge to *stop* it.
-            w, res = info["worker"], info["terminalResource"]
+            owner = _settled_owner(s, host, shows, parent, child, info, checked)
+            w, res = info["worker"], owner["terminalResource"]
             require(w["state"] in FINISHED and res and res["endpointId"] == host.runtime
                     and res["terminalHandle"] == w["agentTerminalHandle"]
                     and res["endpointIncarnation"] == info["dispatch"]["processIncarnation"]
-                    and closed(host, info) and not cid_for(host, token(res["terminalHandle"])), SCOPE)
+                    and closed(host, owner) and not cid_for(host, token(res["terminalHandle"])), SCOPE)
             result[child] = dict(creatorDispatchId=parent, state=w["state"],
                                  resource=token(res["id"]), owner=token(res["ownerDispatchId"]))
     require(all(v["owner"] in result for v in result.values()) and _inventory(host) == workers, SCOPE)
@@ -147,29 +235,37 @@ def _effects(host, info, b):
                     or (items is w["residualResources"] and not agents), "存在其他关联终端，拒绝回收")
 
 
-def _terminals(s, host, target, *, live):
+def _terminals(s, host, target, *, live, settlement=False):
     """No binding inventory in Orca. Reject unexplained tabs, even without an agent."""
     data = host.call("terminal", "list", "--worktree", selector({"instanceId":target["worktree"]}),
                      "--limit", "10000")
     items, scope = data["terminals"], data["hostScope"]
     require(data["truncated"] is False and data["totalCount"] == len(items)
             and scope["hostIds"] == ["local"] and scope["omittedHostIds"] == [], SCOPE)
-    known = {v["term"]:v for v in s["sessions"].values() if v["runtime"] == host.runtime
-             and v["tree"] == target["tree"] and v["status"] == "active"}
-    seen = set()
+    known = [v for v in s["sessions"].values() if v["runtime"] == host.runtime
+             and v["tree"] == target["tree"] and v["project"]==target["project"]
+             and (v["status"]=="active" or (not live and v is target)
+                  or (settlement and v["status"] in ("lost","closed") and v.get("departure")))]
+    seen,alive = set(),set()
     for item in items:
         term = token(item["handle"])
         require(item["worktreeId"] == target["tree"] and item["worktreePath"] == target["project"]
                 and item["executionHostId"] == "local" and item["orphaned"] is False
                 and term not in seen, SCOPE)
-        if (item.get("verdict") == "exited" and item["connected"] is False
-                and item.get("writable") is False):
-            continue
         seen.add(term)
-        require(term in known and item["connected"] is True
-                and clean(item["ptyId"]) + ":" + token(item["incarnationId"]) == known[term]["instance"],
-                "同树存在未核实的关联终端，拒绝回收")
-    require(not live or target["term"] in seen, SCOPE)
+        if (item.get("verdict")=="exited" and item["connected"] is False and item.get("writable") is False):
+            continue
+        matches=[v for v in known if v["term"]==term and
+                 clean(item["ptyId"])+":"+token(item["incarnationId"])==v["instance"]]
+        require(len(matches)==1,"同树存在未核实的关联终端，拒绝回收")
+        if term==target["term"] and not live:
+            import org_resources
+            require(item["connected"] is False and item.get("writable") is False
+                    and org_resources._terminal(host,target)["state"]=="exited","原终端退出证据仍待核实")
+            continue
+        require(item["connected"] is True,"同树已知终端的连接状态仍待核实")
+        alive.add(term)
+    require(not live or target["term"] in alive, SCOPE)
 
 
 def _target(s, actor, b):
@@ -233,24 +329,28 @@ def _unretained(info):
 
 def begin(s, actor, host, sub, dispatch, info, args):
     proposal = plan(s, actor, host, sub, dispatch, info, args)
-    actor["stopPlan"] = dict(proposal, id=uuid.uuid4().hex)
+    fences.assign(actor,dict(proposal, id=uuid.uuid4().hex, createdAt=time.time()))
 
 
 def plan(s, actor, host, sub, dispatch, info, args):
     """Read-only preflight shared with the selected SID view."""
-    require_free(actor)
+    require_free(actor,scoped=True)
     require(sub in (STOP, RELEASE) and "--retry-request" not in args and args.count("--dispatch")==1,
             "禁止重放停止或释放请求")
     b = _binding(info)
     require(b["dispatch"] == dispatch and host.runtime == b["runtime"])
     state = _live(sub, info)
     target = _target(s, actor, b)
+    fences.separate(s,actor,target)
+    require(all(p["binding"]["resource"]!=b["resource"] for p in fences.plans(actor)),PENDING)
     p = dict(phase="prepared", sub=sub, binding=b, state=state,
              actorEpoch=actor["epoch"], target=target["id"], epoch=target["epoch"],
              cid=target["cid"], unretainedStop=sub == STOP and _unretained(info))
     pin = org_review.closeout_pin(s, b)
     if pin is not None:
         p["reviewDigest"] = org_review._digest(pin)
+    require(not target.get("abandonFence") and state!="abandoned",
+            "撤派后原生不会释放活终端。保留原进程和挂载，先 team abandon-check 核对原请求")
     if _successful_release(p):
         _check_task(s, actor, host, p, info)
     return p
@@ -305,7 +405,23 @@ def _check_task(s, actor, host, p, info, *, reconcile=False):
                 and (pin is None or (not departed and task["status"] in ("failed", "abandoned"))), PENDING)
 
 
-def issue(s, actor, sub, did, term, resource, instance, cid, auto_release=None):
+def _live_container(host,row):
+    import org_recovery
+    rec=row.get("recovery") or {}
+    require(row.get("mode")=="run" and not rec.get("unconfirmed") and rec.get("engine"),
+            "缺少原员工的引擎及挂载证据")
+    org_recovery.match_runtime(host,row)
+    facts=org_recovery.container(host,row,rec["volume"])
+    require(facts and all(rec.get(k)==v for k,v in facts.items()), "容器启动时间、镜像或挂载已变")
+    return org_review._digest(facts)
+
+
+def _pins(row):
+    rec=row.get("recovery") or {}
+    return {k:rec.get(k) for k in ("image","containerStart","volumeIdentity","mountIdentity")}
+
+
+def issue(s, actor, sub, did, term, resource, instance, cid, auto_release=None, *, wire=False):
     p = actor["stopPlan"]
     b = p["binding"]
     require(actor.get("busy") and p["phase"] == "prepared" and p["actorEpoch"] == actor["epoch"]
@@ -314,11 +430,20 @@ def issue(s, actor, sub, did, term, resource, instance, cid, auto_release=None):
     host = verify(actor, True)
     target = _target(s, actor, b)
     require((target["id"],target["epoch"],target["cid"]) == (p["target"],p["epoch"],cid))
-    p["descendants"] = _descendants(host, did)
+    if actor.get("stopBacklog"):
+        from copy import copy
+        others=copy(actor)
+        others["stopBacklog"]=dict(actor["stopBacklog"])
+        fences.remove(others,p)
+        fences.separate(s,others,target)
+    p["descendants"] = _descendants(host, did, s=s)
+    require(not set(p["descendants"]).intersection(
+        prior["binding"]["dispatch"] for prior in actor.get("stopBacklog",{}).values()),SCOPE)
     verify(target, True)
     _terminals(s, host, target, live=True)
     info = _show(host, did)
     require(_binding(info) == b and _live(sub, info) == p["state"] and cid_for(host, term) == cid)
+    require(not target.get("abandonFence") and p["state"]!="abandoned",PENDING)
     _effects(host, info, b)
     authorize(s, actor, host, b["run"])
     _check_task(s, actor, host, p, info)
@@ -333,18 +458,34 @@ def issue(s, actor, sub, did, term, resource, instance, cid, auto_release=None):
     p["appointment"] = dict(actor=actor["id"], instance=actor["instance"], cid=actor["cid"],
                             manager=_snapshot(actor), worker=_snapshot(target), reader=dict(actor["reader"]),
                             offset=len(s.get("events", ())))
+    if wire:
+        p["containerPin"]=_live_container(host,target)
+        require(p["containerPin"]==org_review._digest(_pins(target)),SCOPE)
+        p["nativeRequest"]=str(uuid.uuid4())
+        p["releaseRequest"]=str(uuid.uuid4())
+    p["releaseAuthorized"]=(sub==STOP and auto_release=="1" and
+                            info["terminalResource"].get("retainedReason")=="user_requested")
     p["phase"] = "issued"
+    p["issuedAt"]=time.time()
     target["busy"] = target["stopFence"] = p["id"]
     commit(s)
+    if wire:
+        return p["nativeRequest"]
 
 
 def _receipt(actor, p, supplement=False):
     obj = decode(read(Path(actor["priv"]) / ("release.json" if supplement else "main.out")))
     result = obj["result"]
-    require(obj["ok"] is True and obj["_meta"]["runtimeId"] == actor["runtime"]
-            and result["dispatchId"] == p["binding"]["dispatch"]
+    require(obj["ok"] is True and obj["_meta"]["runtimeId"] == actor["runtime"], PENDING)
+    return _validate_receipt(p,result,supplement)
+
+
+def _validate_receipt(p,result,supplement=False):
+    require(result["dispatchId"] == p["binding"]["dispatch"]
             and result["mutation"]["replayed"] is False and token(result["mutation"]["requestId"]),
             "回执运行时、派发或请求身份不符")
+    key=p.get("releaseRequest" if supplement else "nativeRequest")
+    require(not key or key==result["mutation"]["requestId"], "回执不是本次原请求")
     # A settled parent with processAction=none can still have killed a child.
     stopping = not supplement and p["sub"] == STOP
     expected = p["descendants"] if stopping else {}
@@ -379,7 +520,7 @@ def _lost_request(s, actor, target, host, p):
             and actor["root"] == target["root"] == str(org_state.ROOT)
             and actor["status"] == target["status"] == "lost" and target.get("native")
             and actor.get("manager") is target.get("manager") is None
-            and target["id"] == p["target"] and actor.get("stopPlan") == p
+            and target["id"] == p["target"] and fences.select(actor,p["id"]) is p
             and ad.get("epoch") == p["actorEpoch"] and td.get("epoch")
             and pin.get("actor") == actor["id"] and pin.get("instance") == actor["instance"]
             and pin.get("cid") == actor["cid"] and actor["common"] == target["common"]
@@ -402,7 +543,9 @@ def _lost_request(s, actor, target, host, p):
     def ended(event, row, before, epoch):
         return (event["event"] == "失联" and event["target"] == row["id"]
                 and event["before"] == before and event["after"] == org_policy._snapshot(row)
-                and event.get("stopRequest") == p["id"] and row["departure"]["epoch"] == epoch
+                and (event.get("stopRequest") == p["id"] or
+                     (row is actor and p["id"] in event.get("stopRequests", ())))
+                and row["departure"]["epoch"] == epoch
                 and event.get("epochs") == [epoch, row["epoch"]])
     if target["id"] in ad["children"]:
         require(len(events) == 3, PENDING)
@@ -469,6 +612,8 @@ def _check(s, actor, host, p, phase):
     target, b = s["sessions"][p["target"]], p["binding"]
     require(target.get("stopFence") == target.get("busy") == p["id"] and target["cid"] == p["cid"]
             and target["term"] == b["term"] and target["instance"] == b["instance"], PENDING)
+    if p.get("containerPin"):
+        require(org_review._digest(_pins(target))==p["containerPin"],"原容器和挂载登记已改变")
     engine = p.get("engine") or (target.get("recovery") or {}).get("engine")
     if phase == "reconcile":
         require(engine and p.get("engine") == (target.get("recovery") or {}).get("engine"), PENDING)
@@ -494,7 +639,7 @@ def _check(s, actor, host, p, phase):
             and target.get("continuedFrom",[]) == b["prior"], PENDING)
     from org_closeout import unsettled_child
     require(not unsettled_child(s, target)
-            and _descendants(host, b["dispatch"], expected=b) == p["descendants"], SCOPE)
+            and _descendants(host, b["dispatch"], expected=b, s=s) == p["descendants"], SCOPE)
     info = _show(host, b["dispatch"])
     require(_binding(info) == b and info["worker"]["state"] ==
             ("stopped" if p["sub"] == STOP else p["state"]), PENDING)
@@ -505,10 +650,14 @@ def _check(s, actor, host, p, phase):
     _check_task(s, actor, host, p, info, reconcile=phase == "reconcile")
     if phase == "receipt":
         return  # the native receipt may precede PTY and container exit
-    if phase == "reconcile":
+    if phase == "reconcile" or (phase=="0" and p.get("containerPin")):
         _effects(host, info, b)
+        _terminals(s,host,target,live=False,settlement=True)
         _gone(host, target, info, stopped_only=stopped_only)
+    if phase in ("supplement","docker") and p.get("containerPin") and cid:
+        require(cid==p["cid"] and _live_container(host,target)==p["containerPin"],PENDING)
     if phase == "supplement":
+        require(not p.get("nativeRequest") or (p.get("releaseAuthorized") and p.get("originalReceipt")),PENDING)
         require(p["sub"] == STOP and not p.get("supplement") and cid in ("", p["cid"])
                 and t["ownershipState"] == "owned" and t["releaseState"] == "retained"
                 and t["retainedReason"] == "user_requested", PENDING)
@@ -522,6 +671,11 @@ def _check(s, actor, host, p, phase):
             require(status in ("exited","missing"))
         _effects(host, info, b)
         _terminals(s, host, target, live=status == "live")
+        if p.get("containerPin") and status!="live":
+            import org_resources
+            require(org_resources._terminal(host,target)["state"]=="exited","原终端尚未证实退出")
+            if not cid:
+                require(org_resources._container(host,target)["state"]=="absent","原容器仍在或证据不足")
         p["supplement"] = True
         commit(s)
     else:
@@ -539,7 +693,14 @@ def _clear(s, actor, p, release, confirmed):
         target["lastCloseout"]["releaseReceipt"] = p["releaseReceipt"]
         if confirmed and p.get("receiptDigest"):
             target["lastCloseout"]["receiptDigest"] = p["receiptDigest"]
-    del target["busy"], target["stopFence"], actor["stopPlan"]
+    for key in ("nativeRequest","releaseRequest","originalReceipt","supplementReceipt"):
+        if key in p and (key!="releaseRequest" or p.get("supplement")):
+            target["lastCloseout"][key]=p[key]
+    actor.setdefault("stopHistory",{})[p["id"]]=dict(summary(p),state="settled",exited=True,
+            receiptConfirmed=confirmed,releaseState=release,completedAt=time.time(),
+            actorEpoch=p["actorEpoch"],next="已核实原实例退出，禁止重复停止或释放")
+    del target["busy"], target["stopFence"]
+    fences.remove(actor,p)
     s["version"] = s.get("version", 0) + 1
     commit(s)
 
@@ -549,7 +710,20 @@ def finish(s, actor, phase):
     p = actor["stopPlan"]
     require(p["phase"] == "issued" and actor.get("busy") and p["actorEpoch"] == actor["epoch"]
             and phase in ("receipt", "supplement", "docker", "0"), PENDING)
-    result = _receipt(actor, p)
+    try:
+        result = _receipt(actor, p)
+    except (Refused,KeyError,ValueError,TypeError,AttributeError):
+        if p.get("nativeRequest"):
+            p["receiptConflict"]=True
+            commit(s)
+        raise
+    if phase == "receipt":
+        stamped=stamp(result)
+        require(p.get("originalReceipt",stamped)==stamped,PENDING)
+        p["originalReceipt"]=stamped
+        commit(s)
+    if p.get("originalReceipt"):
+        require(p["originalReceipt"]==stamp(result),PENDING)
     if _successful_release(p):
         # Each shell checkpoint reopens the registry. Preserve an authenticated
         # receipt before later reads can fail; it is not approval or exit proof.
@@ -562,7 +736,10 @@ def finish(s, actor, phase):
         return
     if p.get("supplement"):
         require(phase != "supplement", PENDING)
-        _receipt(actor, p, True)
+        extra=stamp(_receipt(actor, p, True))
+        require(p.get("supplementReceipt",extra)==extra,PENDING)
+        p["supplementReceipt"]=extra
+        commit(s)
     host = verify(actor, True)
     authorize(s, actor, host, p["binding"]["run"])
     release = _check(s, actor, host, p, phase)
@@ -574,9 +751,10 @@ def end(s, actor):
     """An exception after issue leaves a durable fence, not permission to retry."""
     p = actor.get("stopPlan")
     if p and p["phase"] == "prepared":
-        del actor["stopPlan"]
-    elif p:
+        fences.remove(actor,p)
+    elif p and p["phase"]=="issued":
         p["phase"] = "unknown"
+        return p["id"]
 
 
 def _gone(host, target, info, *, stopped_only=False):
@@ -584,11 +762,10 @@ def _gone(host, target, info, *, stopped_only=False):
     import org_resources
     resource = info["terminalResource"]
     require((resource["releaseState"] == resource["ownershipState"] == "released" or stopped_only)
-            and not resource.get("retainedReason") and closed(host, info)
-            and org_resources._terminal(host, target)["state"] == "exited"
-            and not cid_for(host, target["term"])
-            and org_resources._container(host, target)["state"] == "absent",
-            "未核实原生停止或释放、原终端退出及原引擎完整容器消失")
+            and not resource.get("retainedReason") and closed(host, info),"原生释放或停止及终端关闭尚未核实")
+    require(org_resources._terminal(host, target)["state"] == "exited","原终端实例退出仍未核实")
+    require(not cid_for(host,target["term"]),"原终端仍有容器或标签被复用")
+    require(org_resources._container(host,target)["state"]=="absent","原引擎完整容器仍在或证据不足")
 
 
 def _observed(s, actor, target):
@@ -654,7 +831,7 @@ def settlement(s, sid):
             and not any(actor.get(k) for k in org_closeout.FENCES)
             and dep.get("epoch") and dep["epoch"] == rec.get("previousEpoch")
             and dep.get("children") == [] and not any(
-                (r.get("stopPlan") or {}).get("target") == sid or
+                any(p.get("target")==sid for p in fences.plans(r)) or
                 sid in (r.get("creator"), r.get("manager")) or
                 (r is not target and (r["cid"] == target["cid"] or
                  r["runtime"] == target["runtime"] and (r["term"] == target["term"] or
@@ -679,26 +856,160 @@ def settle(s, sid):
     return dict(sid=sid, dispatch=b["dispatch"], release="released", receiptConfirmed=False)
 
 
-def reconcile(s, sid):
-    """Owner-only. Query original endpoints, never repeat a native mutation."""
-    actor = s["sessions"][sid]
-    p = actor.get("stopPlan")
-    require(actor["id"] == sid and p and (not actor.get("busy") or actor["status"] != "active"), "没有已结束的待复核请求")
-    if p["phase"] == "prepared":
-        del actor["stopPlan"]
+def stamp(result):
+    """Copy only validated receipt facts before the bridge reuses main.out."""
+    return dict(request=result["mutation"]["requestId"],state=result["state"],
+                action=result["processAction"],digest=org_review._digest(result))
+
+
+def summary(p):
+    b=p["binding"]
+    release=p["sub"]==RELEASE
+    received=p.get("originalReceipt")
+    issued=p.get("phase")!="prepared"
+    return dict(request=p["id"],dispatch=b["dispatch"],sid=p["target"],operation=p["sub"],
+                phase=p["phase"],issued=issued,receiptConfirmed=bool(received),
+                originalRequest=p.get("nativeRequest"),originalReceipt=received,
+                stop="not-requested" if release else "confirmed" if received else "unknown" if issued else "not-sent",
+                release=("confirmed" if (release and received) or p.get("supplementReceipt") else
+                         "unknown" if (release and issued) or p.get("supplement") else "not-sent"),
+                releaseRequest=p.get("releaseRequest") if p.get("supplement") else None,
+                authorizedSupplement=p.get("releaseAuthorized") is True)
+
+
+def attest(s,actor,p):
+    require(not p.get("receiptConflict"), "原始回执与身份或结果冲突，请 Owner 保全证据核对。勿重发")
+    active=actor["status"]=="active"
+    host=_active_request(s,actor,p) if active else Local(actor["runtime"],actor["project"])
+    release=_check(s,actor,host,p,"reconcile")
+    require(_check(s,actor,host,p,"reconcile")==release,PENDING)
+    if active:
+        _active_request(s,actor,p)
+    else:
+        release,_=release
+    return release
+
+
+def reconcile(s, sid, request=None, *, seconds=None):
+    """Read the original endpoints; the only writes settle one proven registry fence."""
+    actor=s["sessions"][sid]
+    p=fences.select(actor,request)
+    require(actor["id"]==sid and (not actor.get("busy") or actor["status"]!="active"),"原请求执行中")
+    if p["phase"]=="prepared":
+        fences.remove(actor,p)
         commit(s)
         return dict(issued=False)
-    require(p["phase"] in ("issued", "unknown") and p["sub"] in (STOP, RELEASE), PENDING)
-    active = actor["status"] == "active"
-    host = _active_request(s, actor, p) if active else Local(actor["runtime"], actor["project"])
-    release = _check(s, actor, host, p, "reconcile")
-    require(_check(s, actor, host, p, "reconcile") == release, PENDING)
-    if active:
-        _active_request(s, actor, p)
+    require(p["phase"] in ("issued","unknown") and p["sub"] in (STOP,RELEASE),PENDING)
+    if seconds is not None:
+        from org_state import read_window
+        with read_window(seconds):
+            release=attest(s,actor,p)
     else:
-        release, _ = release
-        actor.pop("busy", None)
-    confirmed = bool(_successful_release(p) and p.get("receiptDigest")
-                     and p.get("releaseReceipt") in ("released", "already_released"))
-    _clear(s, actor, p, release, confirmed)
-    return dict(dispatch=p["binding"]["dispatch"], exited=True, releaseState=release, receiptConfirmed=confirmed)
+        release=attest(s,actor,p)
+    if actor["status"]!="active":
+        actor.pop("busy",None)
+    confirmed=bool(p.get("originalReceipt") or (_successful_release(p) and p.get("receiptDigest")
+                    and p.get("releaseReceipt") in ("released","already_released")))
+    _clear(s,actor,p,release,confirmed)
+    return dict(dispatch=p["binding"]["dispatch"],exited=True,releaseState=release,receiptConfirmed=confirmed)
+
+
+def pending_status(s,a,p,reason):
+    item=dict(summary(p),state="pending",exited=False,missing=reason,
+              next="等原实例退出后 team stop-check "+p["id"]+"。仍不明请 Owner 按主管 SID 和原请求复核")
+    try:
+        from org_state import read_window
+        with read_window(3):
+            host=verify(a,True)
+            b=p["binding"]
+            authorize(s,a,host,b["run"])
+            info=_show(host,b["dispatch"])
+            require(_binding(info)==b,PENDING)
+            t=info["terminalResource"]
+            item.update(releaseState=t["releaseState"],owner=t["ownershipState"],
+                        observedWorker=info["worker"]["state"],terminal=info["observation"]["status"])
+            if (p.get("releaseAuthorized") and not p.get("supplement")
+                    and t["releaseState"]=="retained" and t.get("retainedReason")=="user_requested"
+                    and info["worker"]["state"]=="stopped" and p.get("originalReceipt")):
+                item["next"]="已核实原停止回执，释放未发。确认回收原留任终端可执行 team stop-release "+p["id"]
+    except OBSERVE_ERRORS:
+        pass
+    return item
+
+
+OBSERVE_ERRORS=(OSError,KeyError,IndexError,Refused,ValueError,TypeError,AttributeError,RuntimeError,subprocess.SubprocessError)
+
+
+def status(s,a,args):
+    """Original manager. An explicit key can confirm, never issue, an operation."""
+    require(a["role"] in ("leader","director","od") and a["status"]=="active"
+            and not a.get("pending") and not a.get("inheritedMail") and len(args)<=1,PENDING)
+    if not args:
+        return dict(pending=[summary(p) for p in fences.plans(a) if p["actorEpoch"]==a["epoch"]],
+                    history=[v for v in a.get("stopHistory",{}).values() if v["actorEpoch"]==a["epoch"]][-20:])
+    key=token(args[0])
+    history=a.get("stopHistory",{}).get(key)
+    if not history and not any(key in (p["id"],p["binding"]["dispatch"]) for p in fences.plans(a)):
+        matches=[v for v in a.get("stopHistory",{}).values() if v["dispatch"]==key and v["actorEpoch"]==a["epoch"]]
+        require(len(matches)==1,"请输入本人本届唯一的原请求号")
+        history=matches[0]
+    if history:
+        require(history["actorEpoch"]==a["epoch"],PENDING)
+        return history
+    p=fences.select(a,key)
+    require(a["epoch"]==p["actorEpoch"] and not a.get("busy"),PENDING)
+    try:
+        result=reconcile(s,a["id"],p["id"])
+    except OBSERVE_ERRORS as exc:
+        reason=str(exc) if isinstance(exc,Refused) else "宿主端点、分页、身份或退出证据不完整"
+        return pending_status(s,a,p,reason)
+    return a.get("stopHistory",{}).get(p["id"],result)
+
+
+def automatic(s,a,key=None):
+    """At most one pending operation per safe boundary; never issue a lifecycle RPC."""
+    if a.get("busy") or a["status"]!="active" or not a.get("stopPlan") or a.get("continuing"):
+        return None
+    try:
+        entries=fences.plans(a)
+        p=fences.select(a,key) if key else min(entries,key=lambda item:item.get("checkedAt",0))
+        if p["phase"]!="unknown" or a["epoch"]!=p["actorEpoch"]:
+            return None
+        return reconcile(s,a["id"],p["id"],seconds=12)
+    except OBSERVE_ERRORS as exc:
+        if "p" in locals() and p in fences.plans(a):
+            p.update(checkedAt=time.time(), lastCheck="待核实" if not isinstance(exc,Refused) else str(exc)[:240])
+            commit(s)
+        return None
+
+
+def supplement(s,a,key):
+    """Explicit first release after a retained STOP. Ambiguous attempts can only be queried."""
+    from org_mail import bound
+    from org_state import eligible
+    eligible(s,a)
+    p=fences.select(a,token(key))
+    require(p["id"]==key and p["phase"]=="unknown" and not a.get("busy") and a["status"]=="active"
+            and p["sub"]==STOP and p.get("releaseAuthorized") is True and p.get("originalReceipt")
+            and p["originalReceipt"]["state"]=="stopped" and not p.get("supplement") and p.get("releaseRequest"),
+            "只允许原主管在原停止已确认、原留任回收已授权且释放从未发出时明确补齐首次释放")
+    host=_active_request(s,a,p)
+    b=p["binding"]
+    require(not p.get("receiptConflict") and p.get("containerPin"),PENDING)
+    from worktree_host import Host
+    import worktree_dispatch
+    scoped=Host(a["priv"],a["project"],a["runtime"],a["instance"],a["tree"],80,lazy=True)
+    require(scoped.handle==a["term"] and str(scoped.common)==a["common"],SCOPE)
+    # The nonblocking repository lock stays held through the single invocation.
+    worktree_dispatch.bound(scoped,"supplement",b["dispatch"],p["cid"])
+    _check(s,a,host,p,"supplement")
+    # _check fsyncs the supplement barrier before this one and only invocation.
+    try:
+        res=bound(host,a).call("orchestration","worker-release","--dispatch",b["dispatch"],
+                                "--retry-request",p["releaseRequest"],"--full")
+        _validate_receipt(p,res,True)
+        p["supplementReceipt"]=stamp(res)
+        commit(s)
+    except OBSERVE_ERRORS:
+        pass
+    return status(s,a,[key])

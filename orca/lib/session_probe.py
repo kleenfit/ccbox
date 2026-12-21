@@ -4,7 +4,7 @@ The host invokes PROBE as dev with /usr/bin/python3 -ISB -c. Never import
 client modules or run client commands. A transcript cannot grant authority.
 """
 
-PROBE = r"""
+EVIDENCE = r"""
 import fcntl
 import hashlib
 import json
@@ -78,8 +78,12 @@ def read_record(stream):
 def stat_fields(pid):
     # /proc/PID/stat comm may itself contain a space or ')'. Index from state.
     fields = (pid / "stat").read_bytes().rsplit(b") ", 1)[1].split()
-    check(fields[0] not in (b"Z", b"X"))
-    return tuple(int(fields[i]) for i in (1, 2, 3, 4, 5, 19))
+    detail = tuple(int(fields[i]) for i in (1, 2, 3, 4, 5, 19))
+    # A tool awaiting wait(2) no longer owns a TTY or writer. Treat it
+    # like a vanished PID only in enumeration. Required PIDs still fail.
+    if fields[0] in (b"Z", b"X"):
+        raise ProcessLookupError()
+    return detail
 
 def executable(pid):
     exe = Path(os.readlink(pid / "exe"))
@@ -221,6 +225,91 @@ def daemon(tui):
     pid, fields = candidates[0]
     return pid, fields
 
+def owned_server(tui):
+    # Only the dedicated child started by the opt-in launcher. No external sockets.
+    with (tui / "cmdline").open("rb") as stream:
+        argv = stream.read(MAX_LINE + 1).split(b"\0")
+    if argv[1:2] != [b"--remote"]:
+        return None
+    url = argv[2]
+    check(re.fullmatch(rb"unix:///tmp/ccbox-codex-[a-z0-9_]{8}/control\.sock", url))
+    target = Path(url.decode()[7:])
+    folder = target.parent.lstat()
+    check(stat.S_ISDIR(folder.st_mode) and folder.st_uid == DEV and not folder.st_mode & 0o077)
+    real = target.resolve(strict=True)
+    check(re.fullmatch(r"/tmp/codex-daemon-1000/[a-f0-9]{64}", str(real)))
+    info = real.lstat()
+    check(stat.S_ISSOCK(info.st_mode) and info.st_uid == DEV and not info.st_mode & 0o077)
+    peers = []
+    for pid in PROC.iterdir():
+        if not pid.name.isdigit():
+            continue
+        try:
+            fields = stat_fields(pid)
+            n = int(pid.name)
+            if fields[:5] != (int(tui.name), n, n, 0, -1):
+                continue
+            if Path(os.readlink(pid / "exe")).name != "codex":
+                continue
+            check(executable(pid) == "codex" and os.path.samefile(tui / "exe", pid / "exe"))
+            with (pid / "cmdline").open("rb") as stream:
+                data = stream.read(MAX_LINE + 1)
+            check(len(data) <= MAX_LINE and data.endswith(b"\0"))
+            args = data.split(b"\0")[1:-1]
+            check(args[:3] == [b"app-server", b"--listen", url] and
+                  len(args) % 2 == 1 and all(k == b"-c" for k in args[3::2]))
+            peers.append((pid, fields, real, [info.st_dev, info.st_ino, hashlib.sha256(data).hexdigest()]))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    check(len(peers) == 1)
+    return peers[0]
+
+def scan_turn(stream):
+    # Return only a model and digests, never the prompt, response, tool data or account.
+    global raw_turn
+    raw_turn = None
+    result.pop("observed", None)
+    result.pop("turn", None)
+    old = os.fstat(stream.fileno())
+    stream.seek(max(0, old.st_size - 4 * MAX_LINE))
+    response = False
+    finished = aborted = None
+    data = stream.read(4 * MAX_LINE)
+    new = os.fstat(stream.fileno())
+    if (new.st_size,new.st_mtime_ns) != (old.st_size,old.st_mtime_ns):
+        return
+    for line in reversed(data.splitlines()):
+        if len(line) > MAX_LINE:
+            break
+        try:
+            item = json.loads(line, object_pairs_hook=unique)
+            typ, ctx = item["type"], item["payload"]
+            if typ == "event_msg" and ctx.get("type") == "task_complete":
+                finished = ctx.get("turn_id")
+            if typ == "event_msg" and ctx.get("type") == "turn_aborted":
+                aborted = ctx.get("turn_id") or "missing"
+            if typ == "response_item" and ctx.get("type") == "message" and ctx.get("role") == "assistant":
+                response = True
+            if typ != "turn_context":
+                continue
+            pins = [ctx.get(k) for k in ("model","effort","approval_policy","sandbox_policy")]
+            if pins[0] and pins[2] and pins[3]:
+                result["turn"] = hashlib.sha256(json.dumps(pins,sort_keys=True).encode()).hexdigest()
+            if (extended and result.get("turn") and ctx.get("cwd") == project
+                    and re.fullmatch(UUID, ctx.get("turn_id") or "")
+                    and re.fullmatch(r"[a-zA-Z0-9_][A-Za-z0-9_.:/@+\[\]-]{0,119}", pins[0])
+                    and re.fullmatch("[a-z]{1,16}", pins[1] or "")):
+                policy = pins[2:] + [ctx.get(k) for k in ("approvals_reviewer","permission_profile",
+                                                          "realtime_active","service_tier")]
+                raw_turn = ctx["turn_id"]
+                result["observed"] = dict(model=pins[0], effort=pins[1],
+                    policy=hashlib.sha256(json.dumps(policy,sort_keys=True).encode()).hexdigest(),
+                    id=hashlib.sha256(ctx["turn_id"].encode()).hexdigest(),
+                    aborted=aborted == raw_turn, answered=bool(response and finished == raw_turn and not aborted))
+            break
+        except (ValueError,TypeError,KeyError,AttributeError):
+            break  # An undecodable tail cannot establish the most recent turn.
+
 def codex(pid):
     isolated = None
     if pid is not None:
@@ -231,7 +320,11 @@ def codex(pid):
         if not isolated:
             check(not requested_isolation(pid))
             tui = pid
-            pid, daemon_stat = daemon(tui)
+            dedicated = owned_server(tui)
+            if dedicated:
+                pid, daemon_stat, channel, result["channel"] = dedicated
+            else:
+                pid, daemon_stat = daemon(tui)
             proof = writer(pid)
         sid, path, lock, log = proof
         check(not expected or expected == sid)
@@ -245,26 +338,76 @@ def codex(pid):
             if pid is not None:
                 check(writer(pid) == (sid, path, lock, log))
                 result["writer"] = [int(pid.name),stat_fields(pid)[-1]]
-                # Optional live-turn evidence for continuation. Never export
-                # text, options, account data or the contents of a rollout.
-                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4 * MAX_LINE))
-                for line in reversed(stream.read(4 * MAX_LINE).splitlines()):
-                    if b'"turn_context"' not in line or len(line)>MAX_LINE:
-                        continue
-                    try:
-                        item = json.loads(line)
-                        if item["type"] == "turn_context":
-                            ctx = item["payload"]
-                            pins = [ctx.get(k) for k in ("model","effort","approval_policy","sandbox_policy")]
-                            if pins[0] and pins[2] and pins[3]:
-                                result["turn"] = hashlib.sha256(json.dumps(pins,sort_keys=True).encode()).hexdigest()
-                            break
-                    except (ValueError,TypeError,KeyError,AttributeError):
-                        continue
+                scan_turn(stream)
                 if not isolated:
-                    check(payload.get("originator") == "codex-tui" and binary_digest(pid) == binary_digest(tui))
+                    check(payload.get("originator") == "codex-tui")
+                    if dedicated:
+                        check(owned_server(tui) == dedicated)
+                        isolated = True
+                    else:
+                        check(binary_digest(pid) == binary_digest(tui))
                     check(stat_fields(pid) == daemon_stat and writer(tui, allow_absent=True) is None)
             return sid, version(payload.get("cli_version")), isolated
+
+def claude_turn(pid, session, stream, ver):
+    # The CLI re-writes its per-PID lease. Bind Linux start ticks, launch
+    # instant and the transcript inode, not the replaceable lease inode.
+    check(session.get("kind") == "interactive" and session.get("entrypoint") == "cli"
+          and session.get("procStart") == str(before[-1]) and ver and session.get("version") == ver
+          and type(session.get("startedAt")) is int)
+    args = (pid / "cmdline").read_bytes()
+    check(0 < len(args) <= MAX_LINE)
+    result["process"] = dict(pid=int(pid.name), start=before[-1],
+        digest=hashlib.sha256(args).hexdigest(), bypass=b"--dangerously-skip-permissions" in args.split(b"\0"))
+    old = os.fstat(stream.fileno())
+    result["writer"] = [int(pid.name), before[-1], session["startedAt"], old.st_dev, old.st_ino]
+    result["idle"] = False
+    # This is evidence for an already authorized actor, never authorization
+    # from a writable transcript. Do not copy content or request arguments.
+    stream.seek(max(0, old.st_size - 4 * MAX_LINE))
+    data = stream.read(4 * MAX_LINE)
+    new = os.fstat(stream.fileno())
+    check((new.st_size,new.st_mtime_ns) == (old.st_size,old.st_mtime_ns))
+    with regular(root / "sessions" / (pid.name + ".json")) as lease:
+        check(session == read_record(lease))
+    pending = False
+    done = False
+    last = mode_pin = None
+    for line in reversed(data.splitlines()):
+        if not line.strip():
+            continue
+        if len(line) > MAX_LINE:
+            return
+        item = json.loads(line, object_pairs_hook=unique)
+        if item.get("isSidechain"):
+            continue
+        if "sessionId" in item:
+            check(item["sessionId"] == session["sessionId"])
+        typ = item.get("type")
+        if typ in ("permission-mode","user") and not mode_pin:
+            mode_pin = item.get("permissionMode")
+        if typ == "user":
+            if last:
+                break
+            pending = True
+        if typ == "system" and item.get("subtype") == "turn_duration" and not last:
+            done = True
+        if typ == "assistant" and not last:
+            last = item
+    if not last or not mode_pin:
+        return
+    model, effort = last["message"].get("model"), last.get("effort")
+    check(last["cwd"] == project and last["version"] == ver
+          and re.fullmatch(UUID, last.get("uuid") or "")
+          and model == last.get("requestedModel") and re.fullmatch(r"[a-zA-Z0-9_][A-Za-z0-9_.:/@+\[\]-]{0,119}",model)
+          and (effort is None or re.fullmatch("[a-z]{1,16}", effort))
+          and last.get("perTurnEffort") in (None,effort))
+    result["turn"] = hashlib.sha256(json.dumps([model,effort,mode_pin]).encode()).hexdigest()
+    answered = bool(done and not pending and last["message"].get("stop_reason") == "end_turn")
+    result["observed"] = dict(model=model, effort=effort, answered=answered,
+        policy=hashlib.sha256(str(mode_pin).encode()).hexdigest(),
+        id=hashlib.sha256(last["uuid"].encode()).hexdigest())
+    result["idle"] = answered and session.get("status") == "idle" and not session.get("waitingFor")
 
 def claude(pid):
     if pid is not None:
@@ -289,13 +432,16 @@ def claude(pid):
             event = read_record(stream)
             if "sessionId" in event and "cwd" in event:
                 check(event["sessionId"] == sid and event["cwd"] == project)
-                return sid, version(event.get("version")), None
+                ver = version(event.get("version"))
+                if extended:
+                    claude_turn(pid, session, stream, ver)
+                return sid, ver, None
     raise ValueError()
 
 result = dict(sessionId=None, version=None, verified=False, isolated=None)
 try:
     agent, project, expected, mode = sys.argv[1:]
-    extended = mode=="continuation" and agent=="codex"
+    extended = mode=="continuation" and agent in ("codex","claude")
     if extended:
         mode="live"
     check(os.getuid() == DEV and agent in ("claude", "codex") and mode in ("live","history"))
@@ -319,5 +465,6 @@ except Exception:
     result = dict(sessionId=None, version=None, verified=False, isolated=None)
 if not result["verified"] or not extended:
     result = {key:result[key] for key in ("sessionId","version","verified","isolated")}
-print(json.dumps(result))
 """
+
+PROBE = EVIDENCE + "\nprint(json.dumps(result))\n"

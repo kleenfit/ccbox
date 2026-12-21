@@ -140,8 +140,17 @@ def appointment(host):
     return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
+def launch_plan(source, requests, selection):
+    if requests:
+        return plan(source, requests)
+    # Selection-only: same protected launcher handshake, no additional paths.
+    require(selection and requests == [])
+    return dict(requests=[], paths={}, identities={}, git={}, guards=[])
+
+
 class Grant:
-    def __init__(self, host, requests):
+    def __init__(self, host, requests, selection=None):
+        self.selection = selection
         self.host = host
         self.appointed = appointment(host)
         self.id = str(uuid.uuid4())
@@ -154,11 +163,12 @@ class Grant:
                 and self.launch["terminal"] == host.handle and self.launch["mode"] in ("run", "shell")
                 and self.launch["common"] == str(host.common), "Leader 挂载来源不符")
         self.launch["mounts"] = self.source["mounts"]
-        self.plan = plan(self.source, requests)
+        self.plan = launch_plan(self.source, requests, selection)
         self.checks = {p: "ro" for p in self.plan["guards"]}
         self.checks.update(self.plan["paths"])
         self.physical = self.leader()
         self.approved = None
+        self.submitted = False
         self.claimed = False
         self.failure = None
 
@@ -221,11 +231,26 @@ class Grant:
         before = version()
         # Orca can restart its launcher automatically on the same terminal.
         # A second invocation must never fall through to an ordinary launch.
-        save(claimed, dict(request=self.id, **binding))
+        selection = self.selection
+        evidence = dict(request=self.id, **binding)
+        if selection:
+            from worktree_dispatch import checkout_identity
+            evidence["checkout"] = checkout_identity(host,binding["tree"])
+        save(claimed, evidence)
+        if selection:
+            import model_choices as choices
+            launch = info["worker"]["startOptions"]["launch"]
+            require(launch["requested"] == {k:opts.get("--"+k) for k in ("agent","model","effort")}
+                    and launch["effective"]["agent"] == opts["--agent"], choices.CONFLICT)
+            choices.match_launch(offer["recovery"], selection, launch["effective"],
+                                 session=bool(selection["control"]))
         mounts = merge(self.plan, offer["project"], offer["mounts"], offer["readonly"])
         offer["mounts"] = mounts
         self.guard()
-        send(conn, dict(plan=self.plan, request=self.id, mounts=mounts))
+        reply = dict(plan=self.plan, request=self.id, mounts=mounts)
+        if selection:
+            reply["selection"] = selection
+        send(conn, reply)
         deadline = min(host.deadline, time.monotonic() + 16)
         while time.monotonic() < deadline:
             self.guard()
@@ -236,12 +261,17 @@ class Grant:
         else:
             raise Refused("未找到待核验的员工容器")
         require(bind(*args) == binding and version() == before, "启动中派发已变化")
-        require(plan(self.source, self.plan["requests"]) == self.plan, "委派目录发生变化")
+        require(launch_plan(self.source, self.plan["requests"], selection) == self.plan, "委派目录发生变化")
+        if selection:
+            choices.preflight(host, dict(cid=cid), opts["--agent"], offer["recovery"], selection["control"])
+            require(bind(*args) == binding and version() == before, "放行前派发已变化")
         actual = inspect(host, cid, offer, self.checks, self.id)
         require(actual == self.physical == self.leader(), "容器实际目录与 Leader 身份不符")
         record = dict(binding, request=self.id, cid=cid, leader=host.handle, runtime=host.runtime,
                       session=host.instance, leaderCid=self.cid, requests=self.plan["requests"],
                       paths=self.plan["paths"], approvedAt=time.time())
+        if selection:
+            record["selection"] = selection
         # Evidence, never a reusable ticket. Only this live host call opens the gate.
         save(host.store / ("grant-" + self.id + ".json"), record)
         self.guard()
@@ -263,7 +293,16 @@ class Grant:
                 server.settimeout(.15)
                 server.listen(4)
                 self.guard()
-                (host.priv / "issued").touch()
+                marker = host.priv / "issued"
+                marker.touch()
+                if self.selection:
+                    import model_start
+                    try:
+                        model_start.reserve(host,self.id,opts,expected)
+                    except Exception:
+                        marker.unlink(missing_ok=True)
+                        raise
+                self.submitted = True
                 future = executor.submit(subprocess.run, [*argv, "--retry-request", self.id],
                                          cwd=host.project, env=host.env, stdin=subprocess.DEVNULL,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
@@ -340,7 +379,19 @@ def delegate(host, value, timeout, count, *args):
     require(count > 0 and count % 2 == 0 and count < len(args))
     requests = [list(args[n:n+2]) for n in range(0, count, 2)]
     args = args[count:]
+    selection = None
+    if requests[-1][0] == "selection":
+        import model_choices as choices
+        control = requests.pop()[1]
+        require(control in ("session", "launch"))
+        parsed = options(host, args, native=not value)
+        if control == "session":
+            parsed["--model-control"] = control
+        selection = choices.selected(parsed, native=True)
+        selection["control"] = parsed.get("--model-control")
     if value:
+        if selection:
+            return start(host, value, timeout, *args, grants=requests, selection=selection)
         return start(host, value, timeout, *args, grants=requests)
     opts = options(host, args, native=True)
     mode = opts["--worktree"]
@@ -350,7 +401,7 @@ def delegate(host, value, timeout, count, *args):
     run = check_tasks(host, opts)
     if run:
         opts["--run"] = run
-    grant = Grant(host, requests)
+    grant = Grant(host, requests, selection) if selection else Grant(host, requests)
     if mode == "current":
         check_project(grant.plan, host.project)
     argv = [host.bin, "orchestration", "worker-start", "--environment", "local", "--json", "--full"]
@@ -374,6 +425,9 @@ def delegate(host, value, timeout, count, *args):
         return 0
     except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError,
             RuntimeError, subprocess.SubprocessError) as exc:
+        if selection and getattr(grant,"submitted",None) is False:
+            print("ccbox: 派发前核验失败，未调用 Orca", str(exc) if isinstance(exc,Refused) else "",file=sys.stderr)
+            return 126
         print("ccbox:", str(exc) if isinstance(exc, Refused) else "未确认委派回执",
               "派发可能已生效，禁止重派。先查 worker-show 和 request-show --request " + grant.id,
               file=sys.stderr)

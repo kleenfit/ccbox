@@ -24,7 +24,7 @@ python3 -IB tools/maint.py check
 ```sh
 SOURCE_DIR="$(pwd -P)"
 cd "${PROJECT:?请先指定独立空目录}"
-CCBOX_ORCA=0 CCBOX_DRYRUN=1 "$SOURCE_DIR/ccbox" --agent codex -- --help
+CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review CCBOX_DRYRUN=1 "$SOURCE_DIR/ccbox" --isolated --agent codex -- --help
 cd "$SOURCE_DIR"
 ```
 
@@ -38,7 +38,12 @@ cd "$SOURCE_DIR"
 export CCBOX="$(pwd -P)/ccbox" CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review
 "$CCBOX" build
 docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
-cd "${PROJECT:?先指定独立空目录}"
+```
+
+核实并单独记录完整镜像 ID，确认标签为 `claude codex`，再做版本和帮助检查。
+
+```sh
+cd "${PROJECT:?choose an empty project}"
 CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
 "$CCBOX" --isolated --agent codex -- --version
 "$CCBOX" --isolated --agent claude -- --version
@@ -52,15 +57,53 @@ Antigravity 与 Cursor 可分别添加，也可同时添加。在新镜像名下
 
 ## 从预演到使用
 
-在源码目录执行 `python3 -IB tools/install.py --apply` 可新建 `~/.local/bin/ccbox` 链接。保留源码并自行核实 PATH。真实运行面向 Apple 芯片 Mac 和支持 Linux 容器的 Docker Desktop。按[构建与登录说明](docs/operations.md)独立核对依赖和授权。登录、推理和可选安装器需另行验证。Windows、Linux 宿主启动、Intel Mac 和其他 Docker 后端均未验证。
+上面构建后已进入临时项目。保留同一终端，用原先的 `CCBOX` 回到源码目录。分步执行，任何一步失败都先停止。核实安装器打印的源和目标，已有入口含断链都不要覆盖。
 
-| 客户端 | 首次登录 | 在获准的项目启动 |
+```sh
+cd "${CCBOX%/ccbox}"
+python3 -IB tools/install.py --dry-run
+```
+
+仅在首次安装时创建 `~/.local/bin/ccbox`，此后保留原源码路径。
+
+```sh
+python3 -IB tools/install.py --apply
+```
+
+每开一个新终端，先把 `PROJECT` 设为这次工作目录的物理绝对路径，把 `REVIEWED_IMAGE` 设为刚核实并记录的完整镜像 ID，包含 `sha256` 前缀。以下命令核对构建标签，直接选用该 ID 并恢复桥设置。预演结果不符请停止。安装器不改 shell 配置，也不需要 `ccbox:latest`。
+
+```sh
+export CCBOX="$HOME/.local/bin/ccbox"
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" CCBOX_ORCA=1
+cd "${PROJECT:?set the same physical project path}" &&
+test "$(docker image inspect --format '{{.Id}}' ccbox:local-review)" = "$CCBOX_IMAGE" &&
+CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
+```
+
+Orca 可能不继承终端变量。按[宿主操作](docs/operations.md)给每个客户端分别指定同一个镜像 ID、启动器和项目配置方式。主会话和下级都要复核。仅在受支持的本地 Orca 终端内才接桥。
+
+确认需要登录后，同一行两条命令在**同一个物理目录**执行，客户端和 `--isolated` 保持一致。不同树可能对应不同卷。希望同一客户端跨项目共享登录和历史时，登录、启动和 Orca 的对应配置都省略 `--isolated`。可选客户端还要选用含有相应客户端的已审核镜像。
+
+| 客户端 | 首次登录 | 启动 |
 | --- | --- | --- |
-| Claude Code | `ccbox login` | `ccbox` |
-| Codex CLI | `ccbox login --agent codex` | `ccbox --agent codex` |
-| Antigravity | `ccbox login --agent agy` | `ccbox --agent agy` |
-| Cursor | `ccbox login --agent cursor` | `ccbox --agent cursor` |
+| Claude Code | `"$CCBOX" login --isolated --agent claude` | `"$CCBOX" --isolated --agent claude` |
+| Codex CLI | `"$CCBOX" login --isolated --agent codex` | `"$CCBOX" --isolated --agent codex` |
+| Antigravity | `"$CCBOX" login --isolated --agent agy` | `"$CCBOX" --isolated --agent agy` |
+| Cursor | `"$CCBOX" login --isolated --agent cursor` | `"$CCBOX" --isolated --agent cursor` |
 
-`-r` 追加只读目录，`-w` 追加读写目录。传给客户端的参数放在 `--` 后面。`--isolated` 为当前项目单独选卷，登录和启动须一致。不要用真实登录卷测试。`--strict` 和 `serve` 仅适用于 Claude。
+Claude 新配置采用 `remoteControlAtStartup: false`。普通启动和原生派工不主动开启远控。旧配置原样保留，包含此前主动开启自动连接的设置。按客户端及账号能力可手动使用 `/rc`、`/remote-control`、明确执行 `"$CCBOX" serve --isolated --agent claude`，也可自行开启自动连接。远控允许从别处操作项目。默认审批模式仍为 `bypassPermissions`。请分别核实目录信任、挂载、审批范围与远控风险。
 
-团队成员在容器内先确认身份。无主管的独立 Worker 可以正常工作。需派工时由宿主任命，工作树保留与员工释放分开处理。参见[团队操作](docs/team.md)、[贡献与离线验证](CONTRIBUTING.md)和[第三方声明](THIRD_PARTY.md)。
+## 派工与调节
+
+容器内先用 `orca team me` 和 `orca team list` 核对职级、直属关系和员工 SID。只有启动时明确选择了 `--model-control session` 并通过宿主核验的 Codex 会话支持原地调整。按目录选择可用型号和档位，每次请求用新编号。
+
+```sh
+orca team model list codex
+orca team model show "$SID"
+orca team model set "$SID" --request tune-01 --model "$MODEL" --effort high
+orca team model check "$SID" --request tune-01
+```
+
+排队请求等待可核实的安全边界。下一轮有完整回答后再复核。中断不算回答。其他客户端可在启动时选型，换人须明确交接并按新会话处理。参见[能力和示例](docs/team-controls.md)、[团队操作](docs/team.md)和[原生权限核对](docs/native-review.md)。
+
+`-r` 追加只读目录，`-w` 追加读写目录。传给客户端的参数放在 `--` 后面。`--strict` 和 `serve` 仅适用于 Claude。升级、回退与卸载先按[宿主操作](docs/operations.md)核对依赖，通常只需撤下本人建立并已核实的链接。不要用全局清扫处理共享资源。另见[贡献与离线验证](CONTRIBUTING.md)和[第三方声明](THIRD_PARTY.md)。

@@ -22,6 +22,28 @@ class Public(unittest.TestCase):
         row=dict(self.row,**changes)
         return validate(dict(self.sample,observations=[row,row]),self.expected,nonce,now)
 
+
+    def test_default_remote_consent_and_review_inventory(self):
+        import json
+        root=Path(__file__).resolve().parents[1]
+        seed=json.loads((root/"image/seed/settings.json").read_bytes())
+        self.assertIs(seed["remoteControlAtStartup"],False)
+        self.assertEqual(seed["permissions"]["defaultMode"],"bypassPermissions")
+        inventory=json.loads((root/"tests/native-contract.json").read_bytes())
+        self.assertEqual(inventory["version"],"1.4.313")
+        self.assertEqual(len(inventory["paths"]),83)
+        for verb in ("send","check","reply","deny","worker-abandon","worker-stop"):
+            key="orchestration "+verb
+            self.assertEqual(inventory["paths"][key][0],key)
+        for name in ("README.md","README.zh-CN.md","docs/operations.md"):
+            doc=(root/name).read_text()
+            self.assertIn("CCBOX_ORCA=1",doc)
+            self.assertIn('CCBOX_IMAGE="${REVIEWED_IMAGE:?',doc)
+            self.assertIn("remoteControlAtStartup",doc)
+            for agent in ("claude","codex","agy","cursor"):
+                pair=f'| `"$CCBOX" login --isolated --agent {agent}` | `"$CCBOX" --isolated --agent {agent}` |'
+                self.assertIn(pair,doc)
+
     def test_expired_or_replayed(self):
         self.assertEqual(self.check(),self.row)
         for kwargs in (dict(now=62),dict(now=0),dict(nonce="old")):

@@ -25,6 +25,13 @@ def option(args, key):
     return args[args.index(key)+1] if key in args else None
 
 
+def bound(host, actor):
+    from copy import copy
+    out = copy(host)
+    out.env = dict(host.env, ORCA_TERMINAL_HANDLE=actor["term"])
+    return out
+
+
 def current(host, row):
     run = host.call("orchestration", "run-current", "--from", token(row["term"]), "--full")["run"]
     if run is not None:
@@ -126,7 +133,8 @@ def direct_unread(host, row):
 def clear_inbox(host, row):
     """Never acknowledge on behalf of the employee. Orca can follow through on unread mail."""
     page = mailbox(host, row)
-    require(not page.get("hasMore") and not page.get("truncated") and page["messages"] == [],
+    require(not page.get("hasMore") and not page.get("nextCursor") and not page.get("truncated")
+            and not page.get("acknowledged") and page.get("count",0)==0 and page["messages"] == [],
             "仍有未读原生消息，可能自动追单。请本人 check 并处理后再交付或续单")
     if row.get("reader") and row.get("custody"):
         run, c = row["reader"]["id"], row["custody"]
@@ -155,7 +163,7 @@ def active(host, row):
     return info
 
 
-def reply_scope(s, host, row, run, message):
+def reply_scope(s, host, row, run, message, *, expected=None, ack=False):
     # Orca accepts replies by ID. Prove membership from a non-consuming read
     # of the actual mailbox, never from a caller-provided address.
     data = mailbox(host, row, run=run, history=True)
@@ -169,9 +177,22 @@ def reply_scope(s, host, row, run, message):
         elif row.get("reader") and addr == "run:"+row["reader"]["id"]:
             require(msg["run_id"] == row["reader"]["id"], STALE)
         else:
-            require(not c and addr == row["term"] and not msg.get("run_id"), STALE)
+            require(not c and not row.get("reader") and addr == row["term"] and
+                    (not msg.get("run_id") or msg.get("run_id")=="run_unbound" or s.get("directRequests")), STALE)
         require(msg["type"] == "question", "只有当前有效提问可用原生 reply，普通通信请用 team send")
         sender = msg["from_handle"]
+        if s.get("directRequests") or expected is not None:
+            from org_direct import original
+            op=original(s,row,msg,expected,ack=ack)
+            if op:
+                if expected is None:
+                    other=s["sessions"][op["actor"]]
+                    row["replyRecipient"]=other["id"]
+                    row["replyMessage"]=message
+                    if other.get("custody"):
+                        row["replyTarget"]=other["custody"]["dispatch"]
+                return
+        require(not expected and (not addr.startswith("term_") or not msg.get("run_id")),STALE)
         if sender.startswith("dispatch:"):
             # A question answer can itself be an unread status. Serialize
             # answers against worker_done so that they cannot start a new job.
@@ -185,12 +206,42 @@ def reply_scope(s, host, row, run, message):
                                 for t in s["sessions"].values() if t["runtime"]==row["runtime"]
                                 and (t.get("custody") or {}).get("dispatch")==did),
                     "提问人已交付、正在交付或派发已变，请核对当前问题")
+            if row.get("stopPlan"):
+                import org_fences
+                matches=[t for t in s["sessions"].values() if t["runtime"]==row["runtime"]
+                         and (t.get("custody") or {}).get("dispatch")==did]
+                require(len(matches)==1,org_fences.WAIT)
+                org_fences.separate(s,row,matches[0])
             row["replyTarget"]=did
         else:
+            # Term-addressed mail from a managed peer needs an authenticated original.
+            require(not any(t["runtime"]==row["runtime"] and t.get("term")==sender
+                            for t in s["sessions"].values()),"旧信不授予新权限，请用 team send 重新核对当前收件人")
             require(sender.startswith("term_") and not host.native(token(sender)),
                     "问题来源已绑定派发，禁止回复旧地址")
         return
     raise Refused("请按原生当前邮箱的提问编号回复，旧线程或其他邮箱不可用")
+
+
+def pinned_reply(s,row,args):
+    """Last-mile grant check for raw native replies to managed letters.
+
+    Called only after shell policy validated FINAL, never directly from a shim.
+    Preserve native CLI formatting and files. A grant cannot be revoked between
+    the second check and issue. An in-flight RPC is not a new authorization.
+    """
+    from org_state import verify
+    require(row.get("busy") is True and row.get("replyRecipient") and row.get("recordReceipt")=="reply"
+            and args[:2]==["orchestration","reply"] and "--help" not in args
+            and row["replyMessage"]==token(option(args,"--id")) and "--retry-request" not in args,STALE)
+    host=verify(row,True)
+    row.pop("busy")
+    try:
+        reply_scope(s,host,row,option(args,"--run"),row["replyMessage"],expected=row["replyRecipient"])
+    finally:
+        row["busy"]=True
+    return subprocess.run([host.bin,*args,"--environment","local"],cwd=host.project,env=bound(host,row).env,
+                          stdin=subprocess.DEVNULL,timeout=25).returncode
 
 
 def context(row):
@@ -198,6 +249,7 @@ def context(row):
 
 
 def begin(s, row, host, args):
+    require(not row.get("abandonFence"),"撤派或结果待核，禁止收发与执行")
     sub = args[1]
     if "--help" in args:
         return
@@ -205,6 +257,9 @@ def begin(s, row, host, args):
     run = option(args, "--run")
     if sub == "send" and option(args,"--to") and row["role"] != "worker":
         raise Refused("普通通信请用 team send，明确续单请用 team continue，禁止向派发地址发信")
+    if sub in ("ask","send","reply"):
+        require(option(args,"--from") in (None,row["term"]) and "--to" not in args,
+                "请使用本人的原生默认地址。其他已授权收件人用 team send 指定会话编号")
     if sub == "send" and ("--interrupt" in args or "--thread-id" in args):
         raise Refused("请用当前问题的 reply 或 team send，不能续用历史线程")
     if sub not in MAIL | MUTATE and not run and sub not in ("run-current","run-list","run-show") and (
@@ -249,13 +304,17 @@ def begin(s, row, host, args):
                             for x in s["sessions"].values()), "请先结清并释放下属再汇总交付")
             require(not any(x["runtime"]==row["runtime"] and x.get("replyTarget")==c["dispatch"]
                             for x in s["sessions"].values()), "回复在途，请先核对并处理原生信件")
+            if s.get("directRequests"):
+                import org_direct
+                org_direct.guard(s,row,outcome=option(args,"--outcome"))
             clear_inbox(host,row)
     if row.get("checking") or row.get("newRun"):
         # Commit with gate's busy marker BEFORE the native command. In particular
         # a plain Worker has no Run reader, but does have a Dispatch generation.
         row["mailProbe"] = dict(method=sub, identity=_identity(row), run=run,
                                 json="--json" in args or sub != "check",
-                                full="--full" in args or sub != "check")
+                                full="--full" in args or sub != "check",
+                                consumes=sub=="check" and not set(args).intersection(("--peek","--all")))
     if sub in MAIL | MUTATE:
         row["recordReceipt"] = sub
 
@@ -315,6 +374,10 @@ def _created(row, method, data):
         return token(task["run_id"])
     run = result["run"]
     if method == "worker-start":
+        if row.get("modelStarting"):
+            import model_start
+            key = row["modelStarting"]
+            model_start._receipt(row["modelStarts"][key],key,result)
         require(run["created"] is True and run["id"] == result["runId"], STALE)
     else:
         require(method == "run-create" and run["coordinator_handle"] == row["term"]
@@ -340,6 +403,8 @@ def _confirm(row, host, probe, data):
 def finish(s, row, rc):
     from org_state import verify
     row.pop("replyTarget", None)
+    row.pop("replyRecipient", None)
+    row.pop("replyMessage", None)
     row.pop("newRun", None)
     row.pop("checking", None)
     capture = row.pop("recordReceipt", None)
@@ -360,10 +425,25 @@ def finish(s, row, rc):
             row.pop("mailRecovery", None)
             if data is not None:
                 _save(row, probe, data)
+            if row.get("modelStarting") and capture == "worker-start":
+                import model_start
+                raise Refused(model_start.WAIT) from exc
             raise Refused(REVIEW) from exc
         if reader:
             row["reader"] = reader
         _forget(row)
+        if probe.get("consumes") and rc==0 and probe.get("json") and s.get("directRequests"):
+            import org_direct
+            try:
+                obj=decode(data)
+                if obj["ok"] is True and obj["_meta"]["runtimeId"]==row["runtime"]:
+                    org_direct.observed(s,row,obj["result"]["messages"])
+            except org_direct.ERRORS:
+                pass  # Missing optional collection evidence is not a failed native check.
+    if capture == "worker-start" and row.get("modelStarting"):
+        import model_start
+        model_start.finish(row,rc)
+        return
     if capture and rc == 0:
         try:
             _receipt(row, capture, read(path, WIRE))
@@ -437,7 +517,11 @@ def reconcile(s, row, host, *args):
     if not probe.get("complete"):
         if reader:
             row["reader"] = reader
-        _receipt(row, probe["method"], data)
+        if probe["method"] == "worker-start" and row.get("modelStarting"):
+            import model_start
+            model_start.finish(row,0,data)
+        else:
+            _receipt(row, probe["method"], data)
         row.pop("mailPending")
         probe.update(complete=True, identity=_identity(row))
         commit(s)

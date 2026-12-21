@@ -25,9 +25,9 @@ jobs:
           persist-credentials: false
           submodules: false
           lfs: false
-      - name: Run portable checks with the runner Python
+      - name: Check offline permissions, consent and client contracts
         run: python3 -IB tools/maint.py portable
-      - name: Verify macOS installation plan and offline fixtures
+      - name: Verify macOS installation, selection, mail and lifecycle fixtures
         if: runner.os == 'macOS'
         run: |
           ./ccbox --help

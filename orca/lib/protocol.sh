@@ -10,7 +10,7 @@ reply() {   # $1 请求编号，$2 退出码；正文取自 $PRIV/out、$PRIV/er
     fi
   fi
   if [ -n "${TEAM:-}" ] && [ -f "$PRIV/team-unread" ]; then
-    printf '\nccbox: 有职级通知或团队信件，请用 orca team inbox 查收。\n' >> "$PRIV/err"
+    printf '\nccbox: 有团队通知或历史记录，请用 orca team inbox 查收。普通来信用 orca orchestration check。\n' >> "$PRIV/err"
   fi
   o="$(head -c "$MAX_OUT" "$PRIV/out" 2>/dev/null | b64e)"
   e="$(head -c "$MAX_OUT" "$PRIV/err" 2>/dev/null | b64e)"
@@ -28,7 +28,7 @@ reply_deny() {   # $1 请求编号，$2 原因
 }
 
 handle() {   # 处理一行请求
-  local line="$1" id n i t v f size deferred="" GATED=""
+  local line="$1" id n i t v f size deferred="" GATED="" od=""
   T=()
   IFS=' ' read -r -a T < <(printf "%s\n" "$line")
   if [ "${T[0]:-}" != Q ]; then log "忽略一行看不懂的内容（${#line} 字节）"; return 0; fi
@@ -72,7 +72,7 @@ handle() {   # 处理一行请求
         KIND+=(A) ;;
       F:*)
         if [ "${ARGS[0]:-}" = team ] && [ "${ARGS[1]:-}" = guide ]; then
-          reply_deny "$id" '用法 orca team guide [worker|leader|director|worktree|recovery]'
+          reply_deny "$id" '用法 orca team guide [worker|leader|director|worktree|recovery|model|control]'
           return 0
         fi
         f=$((f + 1))
@@ -104,6 +104,26 @@ handle() {   # 处理一行请求
     reply_deny "$id" "尚未核实本机职级和派发，请 Owner 复核原启动"
     return
   fi
+  # A full prefix cannot opt out of managed custody, selectors or launch limits.
+  if [ "${ARGS[0]}" = full ]; then
+    case "${ARGS[1]:-}" in
+      orchestration|worktree|skills)
+        if [ -z "${TEAM:-}" ] || [ "$f" != 0 ]; then
+          reply_deny "$id" "full 只接受已登记主管的文字参数"
+          return
+        fi
+        ARGS=("${ARGS[@]:1}")
+        KIND=("${KIND[@]:1}")
+        n=$((n-1))
+        od=od- ;;
+    esac
+  fi
+  # This is a managed alias. Never forward a raw approval capability.
+  if [ "${ARGS[0]}" = orchestration ] && [ "${ARGS[1]:-}" = deny ]; then
+    ARGS=(team deny "${ARGS[@]:2}")
+  elif [ "${ARGS[0]}" = orchestration ] && [ "${ARGS[1]:-}" = worker-abandon ]; then
+    ARGS=(team abandon "${ARGS[@]:2}")
+  fi
   if [ "${ARGS[0]}" = team ] || [ "${ARGS[0]}" = full ]; then
     if [ -z "${TEAM:-}" ] || [ "$f" != 0 ]; then
       reply_deny "$id" "需要本地独立身份，仅接受文字参数"
@@ -117,7 +137,7 @@ handle() {   # 处理一行请求
       deferred=continuation
       rm -f "$PRIV/issued"
     fi
-    team_tool "${ARGS[0]}" "$PRIV" "${ARGS[@]:1}" > "$PRIV/out" 2> "$PRIV/err"
+    team_tool "${od}${ARGS[0]}" "$PRIV" "${ARGS[@]:1}" > "$PRIV/out" 2> "$PRIV/err"
     RC=$?
     if [ "$deferred" = continuation ] && [ -f "$PRIV/issued" ]; then
       reserve_start
@@ -128,7 +148,7 @@ handle() {   # 处理一行请求
     return
   fi
   if [ -n "${TEAM:-}" ]; then
-    if ! team_tool begin "$PRIV" "${ARGS[@]}" > "$PRIV/out" 2> "$PRIV/err"; then
+    if ! team_tool "${od}begin" "$PRIV" "${ARGS[@]}" > "$PRIV/out" 2> "$PRIV/err"; then
       reply "$id" 126
       return
     fi
@@ -185,6 +205,9 @@ handle_native() {
       esac
     done
     team_tool runs "$PRIV" "${run_opts[@]}" > "$PRIV/out" 2> "$PRIV/err"
+    reply "$id" "$?" || return 1
+  elif [ -n "${GATED:-}" ] && [ "${FINAL[1]:-}" = reply ] && [ "$(cat "$PRIV/out")" = pinned-reply ]; then
+    team_tool pinned-reply "$PRIV" "${FINAL[@]}" > "$PRIV/out" 2> "$PRIV/err"
     reply "$id" "$?" || return 1
   elif [ -n "$WT_MANAGE" ]; then
     worktree_helper manage "${ARGS[@]:1}" > "$PRIV/out" 2> "$PRIV/err"

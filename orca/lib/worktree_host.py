@@ -169,7 +169,8 @@ class Host:
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  timeout=min(12, remaining))
             if (run.returncode == 1 and args[:2] in (("orchestration","worker-start"),
-                    ("orchestration","task-create")) and args.count("--retry-request") == 1):
+                    ("orchestration","task-create"),("orchestration","send"),
+                    ("orchestration","deny"),("orchestration","worker-abandon")) and args.count("--retry-request") == 1):
                 reply = decode(run.stdout)
                 if reply["ok"] is False and "result" not in reply and reply["_meta"]["runtimeId"] == self.runtime:
                     error = reply["error"]

@@ -173,6 +173,7 @@ def _apply(state, actor, row, role, manager, pending=None):
         _invalidate(state, actor, row["id"])
         row.pop("reviewPromotion", None)
         row["epoch"] = _id()
+        row["appointmentChangedAt"] = time.time()
     row.update(role=role, manager=manager, pending=pending)
     from org_mail import changed
     changed(row, before)
@@ -214,6 +215,7 @@ def _before_epoch_change(state, row, role):
                 and not child.get("stopFence") and not child.get("stopPlan")):
             continue
         who = f"员工 {child['id']} 派发 {did or '未知'}"
+        _require(not child.get("abandonFence"),who+" 撤派待结清，先复核回执和实际占用")
         reviews = [p for p in pins if p.get("taskId") == c.get("task") and p.get("runId") == c.get("run")]
         for pin in reviews:
             pending = pin.get("pending") or {}
@@ -242,6 +244,7 @@ def _before_epoch_change(state, row, role):
 
 def change(state, actor, target, role, manager="auto", *, fixed=None):
     row = _active(state, target)
+    _require(not row.get("abandonFence"),"撤派或结果待核，保留原任期和终端")
     rank = _rank(role)
     scope = None
     if actor is not None:
@@ -355,13 +358,14 @@ def depart(state, target, status, actor=None):
         row["departure"] = dict(at=time.time(), epoch=row["epoch"],
                                 children=[child["id"] for child in children])
     request = (row.get("stopPlan") or {}).get("id") or row.get("stopFence")
+    requests = ([request] if request else []) + list(row.get("stopBacklog",{}))
     previous = row["epoch"]
     for child in children:
         pending = ORPHANED if child.get("native") else None
         prior = child["epoch"]
         _apply(state, actor, child, child["role"], None, pending)
-        if request and request == child.get("stopFence"):
-            state["events"][-1].update(stopRequest=request, epochs=[prior, child["epoch"]])
+        if child.get("stopFence") in requests:
+            state["events"][-1].update(stopRequest=child["stopFence"], epochs=[prior, child["epoch"]])
     _invalidate(state, actor, target)
     before = _snapshot(row)
     if row["status"] == "active" and "recovery" in row:
@@ -375,6 +379,8 @@ def depart(state, target, status, actor=None):
     _record_role(state, actor, "已关闭" if status == "closed" else "失联", row, before)
     if request:
         state["events"][-1].update(stopRequest=request, epochs=[previous, row["epoch"]])
+        if len(requests)>1:
+            state["events"][-1]["stopRequests"]=requests
     for message in state.get("mail", []):
         if message["to"] == target and message["status"] == "queued":
             message["status"] = "failed"
@@ -437,6 +443,7 @@ def _proof(state, sender, to, reply=False):
     _require(sender != to, "不能给自己发信")
     a, b = _active(state, sender), _active(state, to)
     ab, ba = list(_line(state, a)), list(_line(state, b))
+    _require(not any(r.get("abandonFence") for r in (a,b,*ab,*ba)), "撤派或结果待核，禁止沿用原通信权限")
     # Bind to both management chains, including intermediate authorities.
     proof = sorted({r["epoch"] for r in [a, b, *ab, *ba]})
     if a["role"] in ("director", "od") and b["role"] in ("director", "od"):
@@ -456,7 +463,7 @@ def _proof(state, sender, to, reply=False):
 
 def _valid(state, message):
     try:
-        return message["status"] in ("queued", "delivered") and message["proof"] == _proof(
+        return not message.get("sealedByDispatch") and message["status"] in ("queued", "delivered") and message["proof"] == _proof(
             state, message["sender"], message["to"], reply=bool(message["reply"]))
     except ValueError:
         return False
@@ -467,31 +474,22 @@ def _public(message):
 
 
 def send(state, actor, to, body, reply=None, request=None):
-    """Send ordinary mail only. Replies and retries re-check the original participants."""
-    _require(isinstance(body, str) and body.strip() and len(body.encode("utf-8")) <= 4096,
-             "信件正文须为 1 至 4096 字节")
-    _require(request is None or (isinstance(request, str) and 0 < len(request) <= 128),
-             "消息请求号无效")
-    proof = _proof(state, actor, to, reply is not None)
-    letters = [m for m in state.get("mail", []) if m["kind"] == "message"]
-    if reply is not None:
-        original = next((m for m in letters if m["id"] == reply), None)
-        _require(original and (original["sender"], original["to"]) == (to, actor)
-                 and _valid(state, original) and original["proof"] == proof, "原信件不属于当前授权")
-    if request is not None:
-        for prior in letters:
-            if prior["sender"] == actor and prior.get("request") == request:
-                _require(_valid(state, prior) and prior["to"] == to and prior["body"] == body
-                         and prior["reply"] == reply, "消息请求号已失效或正文不一致")
-                return _public(prior)
-    # Preserve request tombstones rather than silently replaying a forgotten id.
-    _require(len(letters) < 2048, "信件记录已满，请由宿主归档")
-    _require(sum(m["sender"] == actor and m["status"] == "queued" and _valid(state, m)
-                 for m in letters) < 64, "待收取信件过多")
-    message = dict(id=_id(), at=time.time(), kind="message", sender=actor, to=to, body=body,
-                   reply=reply, status="queued", request=request, proof=proof)
-    state.setdefault("mail", []).append(message)
-    return _public(message)
+    """Programmatic managed callers must hold the same host registry lock as team."""
+    from org_direct import ordinary
+    return ordinary(state, _active(state, actor), _active(state, to), body, reply=reply, request=request)
+
+
+def legacy_receipt(state, actor, to, body, reply, request):
+    """An exact old ID may return a receipt. Never enqueue a legacy letter."""
+    _require(request and isinstance(request,str))
+    _proof(state,actor,to,reply is not None)
+    entries=[m for m in state.get("mail",[]) if m["kind"]=="message"
+             and m["sender"]==actor and m.get("request")==request]
+    _require(len(entries)==1,"历史请求不唯一，请核对原回执")
+    prior=entries[0]
+    _require(_valid(state,prior) and prior["to"]==to and prior["body"]==body
+             and prior["reply"]==reply,"消息请求号已失效或正文不一致")
+    return _public(prior)
 
 
 def inbox(state, actor, peek=False):

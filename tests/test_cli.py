@@ -273,6 +273,30 @@ echo "fixture $*"
         (install / "lib/config.sh").unlink()
         self.rejected(exe=exe)
 
+    def test_new_consent_wording_without_changing_claude_arguments(self):
+        preview=self.invoke("login","--isolated","--agent","claude")
+        self.assertEqual(preview.returncode,0)
+        self.assertIn("跳过逐项审批",preview.stderr)
+        self.assertIn("默认不自动连接",preview.stderr)
+        self.assertIn("/rc 或 /remote-control",preview.stderr)
+        self.assertNotIn("都选同意",preview.stderr)
+        service=self.invoke("serve","--isolated","--agent","claude")
+        self.assertEqual(service.returncode,0)
+        self.assertIn("允许远程操作项目",service.stderr)
+        self.assertIn("按需要决定",service.stderr)
+        self.assertNotIn("都回答",service.stderr)
+        argv=docker_argv(service.stdout)
+        self.assertIn("remote-control",argv)
+        self.assertIn("bypassPermissions",argv)
+        for extra in ({},{"ORCA_TERMINAL_HANDLE":"term_review","CCBOX_ORCA":"1"}):
+            args=self.plan("--isolated","--agent","claude","--","--model","sonnet",**extra)
+            self.assertEqual(args[-3:],["claude","--model","sonnet"])
+            self.assertFalse(any("remote-control" in s or "remoteControlAtStartup" in s
+                                 or s in ("--rc","/rc","/remote-control") for s in args))
+        for opt in ("/rc","/remote-control"):
+            self.assertEqual(self.plan("--isolated","--agent","claude","--",opt)[-2:],["claude",opt])
+        self.assertFalse(self.calls.exists())
+
     def test_baseline(self):
         # Only execute the CLI from the reviewed, immutable baseline. Stub the
         # two executable files that dry-run checks with -x but never invokes.
@@ -312,7 +336,20 @@ echo "fixture $*"
                     def normalize(text):
                         return text.replace(str(old) + "/", str(ROOT) + "/")
 
-                    self.assertEqual(after.stderr, normalize(before.stderr))
+                    # Only four consent lines differ. Still compare all Docker
+                    # arguments and the complete expected text on every path.
+                    expected = normalize(before.stderr)
+                    if "login" in args:
+                        expected=expected.replace("再把网页上显示的代码粘回这里。问到 bypass 模式和 Enable Remote Control 都选同意 / y。",
+                            "仅把代码粘回自己的登录终端。此镜像默认 bypassPermissions，会跳过逐项审批。只在已核实的环境中继续。")
+                        expected=expected.replace("登录好以后输入 /exit 退出。",
+                            "目录信任和 Remote Control 请分别决定。新配置默认不自动连接，可用 /rc 或 /remote-control 主动开启。登录好后用 /exit 退出。")
+                    if args == ["serve"]:
+                        expected=re.sub(r"启动后台服务 (ccbox-serve-[^。\n]+)。如果问到信任目录或 Enable Remote Control，都回答 y。",
+                            r"你已选择 Remote Control 后台服务 \1。它允许远程操作项目并使用 bypassPermissions，容器可自动重启。",expected)
+                        expected=expected.replace("看到连接信息后按 Ctrl-] 两次转到后台（别按 Ctrl-C，那会让它重启）。",
+                            "信任目录和远程访问请分别核实，按需要决定。要保留连接，可按 Ctrl-] 两次转入后台。结束服务请用 ccbox stop。")
+                    self.assertEqual(after.stderr,expected)
                     if before.stdout.startswith("docker ") and after.stdout != normalize(before.stdout):
                         self.assertEqual(docker_argv(after.stdout),
                                          [normalize(arg) for arg in docker_argv(before.stdout)])

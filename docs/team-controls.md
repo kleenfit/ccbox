@@ -1,0 +1,137 @@
+# 主管操作示例 · Manager examples
+
+先用 `orca team me` 和 `orca team list` 核对本人职级、员工完整 SID 及汇报关系。`TREE` 是当前仓库清单返回的已有树完整 ID 或实例 selector。`RUN`、`TASK`、`DISPATCH`、`QUESTION` 和 `APPROVAL` 都取自原生回执。示例按需要选择，不能把不同处理方式串在一起自动执行。以下均为员工容器内命令。宿主专用命令另行标明。
+
+Check your role and the employee's current manager first. Use full session IDs, a verified checkout and the original native IDs. Examples are alternatives. Issue one request at a time and keep the key. Use the same key to check uncertain outcomes.
+
+## 派工与选型 · Starting an employee
+
+```sh
+orca team guide model
+orca team model list
+orca team model list codex
+orca orchestration worker-start --agent codex --worktree "$TREE" --keep-open \
+  --model "$MODEL" --effort high --model-control session \
+  --spec "复核边界条件并报告仍未通过的测试" --json --full
+orca worktree dispatch-verify --worktree "$TREE" --dispatch "$DISPATCH" --json
+orca team model show "$SID"
+```
+
+- `MODEL` 取实际客户端能识别的模型 ID。目录只证明本机能力。由宿主核实实际容器版本和参数，不自动联网列订阅。省略选型沿用原设置。不要重复 profile 中的同类参数。单独调整强度要能确认原模型。不要通过选型改变客户端、服务商、审批、fast 或 persistent。
+- 原生 `current` 和 `new-child` 也可选型。目录按需显式加 `-w "$OUTPUT"` 或 `-r "$SOURCE"`。独立任职另用 `orca team start --request audit-01 --agent claude --worktree "$TREE" --model "$CLAUDE_MODEL" --effort high --spec "核对边界"`。有上行派发的固定 Leader 走原生链。
+- 预检明确未发出时才可直接更正参数。原生选型派发回执不明用 `orca team model start-check`，已有原请求号可在后面加上它。核对原生 `worker-show`、精确派工回执及交互状态。存活但卡在提示的员工请联系 Owner，不要代按确认。独立任职查 `orca team receipt audit-01`。
+- 只对本届本人原派发已失败且已释放、原终端与容器已核实退出的场景使用下例。保留原 Run、Task、Agent 和树，原来新建的子树此时用已有树实例。目录另行重授，原有审核约束继续生效。禁止为换模型故意报失败。
+
+Use a client model ID from a trusted source. Only Codex offers a verified bundled catalog here. A listing cannot prove account access. Omit selection to keep defaults. Use `start-check` for an uncertain selected start and `team receipt` for a separate appointment. Retry a failed and released assignment only once with its original owner, IDs and checkout. Regrant directories explicitly.
+
+```sh
+orca orchestration worker-start --agent codex --worktree "$TREE" --keep-open \
+  --run "$RUN" --task "$TASK" --retry-of "$DISPATCH" \
+  --model "$MODEL" --effort medium --model-control session --json --full
+```
+
+## 运行中调整 · In-session control
+
+直属 Leader 管 Worker，Director 可管直属 Worker 和直属 Leader。隔级只提议，由仍在任的直属主管核实接受。只有明确选择 `--model-control session` 且证实原进程和首轮的 Codex 才能原地调整。它使用本容器内私有 Unix 套接字，保留同一客户端。既有普通会话不自动加入。不能叠加独立后台参数或任意启动配置。兼容原生终端身份参数时仍逐项核对宿主来源。
+
+```sh
+orca team model set "$SID" --request tune-01 --model "$NEXT_MODEL" --effort high
+orca team model check "$SID" --request tune-01
+# 只在待发时取消 / Cancel before issue only
+orca team model cancel "$SID" --request tune-01
+# 仅调整已核实模型的档位 / Effort only, known model
+orca team model set "$SID" --request tune-02 --effort medium
+# 隔级由 Director 提议 / Director
+orca team model propose "$SID" --request plan-01 --model "$NEXT_MODEL"
+# PROPOSAL 取提议回执，由直属主管接受和复核 / Direct manager
+orca team model accept "$SID" --request local-01 --proposal "$PROPOSAL"
+orca team model check "$SID" --request local-01
+# Director 查看结果，不读下层 Run / Result only
+orca team model proposal "$SID" --request plan-01
+```
+
+`requested` 是要求，`launch` 是启动参数，`settings` 是设置回读，`observed` 是可核实的实际轮次。`queued` 在正常观察周期等待安全边界，最多十分钟。中断后仅有 `turn_aborted` 不算回答。可取消待发调整，或等之后正常回答并空闲。`awaiting_turn` 只确认设置，`confirmed` 还需同一会话另一轮匹配的回答。`unknown` 只复核，禁止重发。不会自动发起验证轮次，无法保证抢在唤醒前生效。
+
+Only a Codex session started with the explicit control option supports in-place changes. A Director can propose changes for an indirect report. The direct manager must accept them. Read-back, a verified subsequent answer and provider-side execution are different facts. Wait for a normal turn. An aborted turn does not count. Cancel an unsent change before assigning further work if necessary.
+
+| 客户端 / Client | 启动选型 / Launch | 原地变更 / Live | 原会话续单 / Renewal |
+| --- | --- | --- | --- |
+| Codex | model, compatible effort | 专属会话 / opt-in | 有条件 / conditional |
+| Claude Code | model, compatible effort | 不支持交互式切换 / no TUI control | 有条件 / conditional |
+| Antigravity | model, compatible effort | 无已验证通道 / unverified | 原树交接 / handover |
+| Cursor | model | 无已验证通道 / unverified | 原树交接 / handover |
+
+## 在途沟通与收尾 · Delivery and interruption
+
+```sh
+orca team guide control
+orca team send "$SID" "请说明还缺哪些测试" note-01
+orca team direct-check note-01
+# 收件人按原消息号回复 / Recipient
+orca orchestration check --json --full
+orca orchestration reply --id "$QUESTION" --body "还缺空输入测试" --json
+```
+
+只要能安全定位，普通同事信与直属通知由 Orca 保存正文和投递。也可按原线程用 `orca team reply "$SID" "$QUESTION" "已收到" answer-01`。`team inbox` 继续提供旧信、管理通知和独立任务记录。原收件人可能在撤权后读到先前合法投递的未读信。旧信不授权回复、新发送、新动作或续单。不得继续读已移交的 Run。原生接收、唤醒、收取、本人回复和实际执行是不同的事实。回执不明时用原请求名复核，禁止换号重发。
+
+Use native check and reply for ordinary mail. The original recipient may still see previously delivered mail after revocation. A previous message cannot authorize a new action or carry authority into a different session. Native acceptance does not prove reading or execution.
+
+```sh
+orca team direct "$DISPATCH" --mode handover --request wrap-01 \
+  --body "保留已落盘成果，核实工具状态，说明未完成项，先别接新任务"
+orca team direct-check wrap-01
+# 原员工收到收尾请求并核实实际结果后 / Original assignee
+orca team acknowledge "$DISPATCH" wrap-01 partial "草稿已保存，仍缺边界测试"
+```
+
+| 模式 / Mode | 用途与界限 / Semantics |
+| --- | --- |
+| `notice` | 原生问题，普通投递。Native question. |
+| `immediate` | 要求立即投递，忙时可能拒绝。A busy peer may refuse. |
+| `handover` | 保留进程，请本人明确交接。Request a handover. |
+| `interrupt` | 一次原生尽力中断。可能只收到普通信，禁止补发。Best effort, possible mail fallback. |
+| `codex-interrupt` | 先核对原生投递，再只针对已绑定的 Codex 活跃轮次发中断。Check the original turn for an actual abort. |
+
+最后三种需原员工收件后明确 `partial` 或 `ready`。这是本次交接的业务答复。一般消息不需二次领取。仅中断一轮不保证工具退出，核实文件、工具与未决项后再走原生交付和审核。部分完成不能报成功或放行下游。若回执只证明收到中断要求，继续等待核实，不能自行升级为停止。目标正在管理下层 Run 时用其当前地址，不能保证立即投递或中断的路径会拒绝。
+
+Only an explicit handover or interrupt needs a handover reply. Verify outstanding tools and files independently. A partial result cannot qualify as success. Continue through the original delivery and review process. Never infer an exit or silently stop an employee.
+
+## 续单、拒绝审批与回收 · Renewal, denial and release
+
+```sh
+# 已审核成功且符合留用条件，按原样重授全部目录 / Repeat any original grants
+orca team continue --request follow-01 --dispatch "$DISPATCH" --spec "补做另一组输入测试"
+orca team continue-check follow-01
+# 只拒绝本次升级的待审提示 / Deny one outstanding escalation
+orca team deny --dispatch "$DISPATCH" --prompt "$APPROVAL" --reason "请先缩小范围"
+orca team deny-check "$APPROVAL"
+```
+
+同届直属主管可对本人精准派发到已有树、明确留用且已结算的 Codex 或 Claude 续单。复核原 SID、客户端会话、终端、容器、权限、模型、挂载和审核后，明确新增一张任务。按新 Task 和 Dispatch 汇报。审批拒绝仅支持能核实原生升级事件的 Claude 和 Antigravity，拒绝原因可能由原生另投普通信，不再补发，无法代为批准。
+
+Renew only a verified retained assignment on an existing checkout, with the same manager, client and grants. This creates one new task. Use its new IDs. Denial needs one verifiable pending Claude or Antigravity escalation. It grants no approval authority.
+
+```sh
+# 仅在真正决定终止时 / Explicit termination
+orca orchestration worker-stop --dispatch "$ACTIVE" --json
+# 已结算且待释放的留任员工 / Finished and retained
+orca orchestration worker-release --dispatch "$RETAINED" --json
+# 查询及复核 / Inspect or reconcile only
+orca team stop-check
+orca team stop-check "$REQUEST"
+# 仅满足下文条件时 / First, previously authorized release only
+orca team stop-release "$REQUEST"
+# 明确撤派且接受保留资源时 / Explicitly leave resources in place
+orca team abandon --dispatch "$DISPATCH" --request drop-01 --reason "本轮取消" --keep-resources
+orca team abandon-check drop-01
+```
+
+停止后桥在原请求上有界复核。`receiptConfirmed=false` 表示缺少原回执。证实退出仍保留这一历史事实。已知无关的员工可以继续，关联派发、树、依赖和子链须等待。只有原主管确认停止已有原生回执、此前明确授权留任清理、原释放从未发出且身份与资源仍一致时，才可用 `stop-release` 在锁内首次补发释放。用户另行保留、结果不明、缺证据时不得替代执行。疑难时请 Owner 在宿主用 `ccbox lead stop-check "$MANAGER_SID"`，原生自动释放无停止计划时用 `ccbox lead release-check "$SID"`。
+
+撤派会撤销原派发能力。进程和既有挂载仍可能存活。待本人退出并确认原生释放后才核对复用条件。手动 Worker、同目录其他终端和服务均须单独保护。换主管、换客户端或缺少原地能力时先在原任务核验、交接、审核并自下而上释放。Owner 可在宿主用 `ccbox lead handover "$SID"` 复核。原树重新派工是新会话，目录必须重授。恢复也不重放旧任命、审批覆盖或任意配置。
+
+Check the original request after a timeout. A verified exit cannot recreate a missing receipt. Use `stop-release` only for a previously authorized first release following an acknowledged stop. Abandonment can leave live tools and mounts. Preserve the checkout and check actual resource ownership before reuse. For a change of manager or client, settle the old chain from the leaves, then start a new session on the same checkout with fresh grants.
+
+`orca full` 仅为明确授予 O_Director 的受限入口。可查版本、帮助、状态和指定仓库元数据。派工、工作树等别名与普通入口走同一套权限，不再透传任意宿主命令。没有管理关系的手动 Worker 仍独立，不因共享目录而被接管。
+
+The explicit O_Director interface permits a limited set of host metadata queries. Managed aliases use the same authorization gates. It cannot inject terminal input, bypass approval or control unrelated manual employees.

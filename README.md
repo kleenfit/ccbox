@@ -29,7 +29,7 @@ To preview a container, choose a separate, empty directory at a safe physical pa
 ```sh
 SOURCE_DIR="$(pwd -P)"
 cd "${PROJECT:?choose an existing scratch directory}"
-CCBOX_ORCA=0 CCBOX_DRYRUN=1 "$SOURCE_DIR/ccbox" --agent codex -- --help
+CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review CCBOX_DRYRUN=1 "$SOURCE_DIR/ccbox" --isolated --agent codex -- --help
 cd "$SOURCE_DIR"
 ```
 
@@ -52,17 +52,71 @@ Start in the source directory containing `ccbox`. On a fresh Docker engine, firs
 ```sh
 export CCBOX="$(pwd -P)/ccbox" CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review
 "$CCBOX" build
+docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
+```
+
+Check the full image ID and the expected `claude codex` label. Save the ID separately. Then run the version and help checks.
+
+```sh
 cd "${PROJECT:?choose an empty project}"
+CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
 "$CCBOX" --isolated --agent codex -- --version
+"$CCBOX" --isolated --agent claude -- --version
+"$CCBOX" --isolated --agent codex -- --help
 "$CCBOX" --isolated --agent claude -- --help
 ```
 
 The default build includes Claude and Codex. It needs no vendor installer hash for either of them. Antigravity and Cursor are independent options. Each needs its own pre-reviewed installer digest. A missing optional client is reported before its profile is created. The build needs network access. These checks need no login or model request. They can create Docker resources and project trust records. Stop if the engine or profiles are shared.
 
-## Install deliberately
+## Install and choose the image
 
-After review, `python3 -IB tools/install.py --apply` creates a new `~/.local/bin/ccbox` symlink. Keep the source in place and put the link directory on your own PATH. It does not build the image or change shell profiles. Follow [the build and login procedure](docs/operations.md) before a real launch. It covers dependencies, first login, limiting mounts, upgrades, rollback and removal.
+Run each step separately and stop at any failure. Start with the source path saved above and the same shell. Review the paths the installer prints. Skip installation if the link or another entry already exists.
 
-From a trusted project, `ccbox` selects Claude. Use `ccbox --agent codex`, `ccbox --agent agy` or `ccbox --agent cursor` for the other clients. Pass client options after `--`. Host help and the in-container guide are primarily in Chinese. No Orca installation is needed for a plain launch.
+```sh
+cd "${CCBOX%/ccbox}"
+python3 -IB tools/install.py --dry-run
+```
 
-For role-aware workflows see [worktree and team operations](docs/team.md). For tests, source history and safe changes see [contributing](CONTRIBUTING.md). See [third-party software](THIRD_PARTY.md) before building or distributing anything.
+Only for a new entry, keep the reviewed source in place and create the user link once.
+
+```sh
+python3 -IB tools/install.py --apply
+```
+
+For **every fresh terminal**, set `PROJECT` to the physical working directory and `REVIEWED_IMAGE` to the full `sha256` ID you recorded after reviewing your build. This checks the review tag against that ID, selects the image directly and restores the bridge setting. Stop on a mismatch or if the preview lists a different image. The installer does not persist environment variables. No `ccbox:latest` tag is needed.
+
+```sh
+export CCBOX="$HOME/.local/bin/ccbox"
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" CCBOX_ORCA=1
+cd "${PROJECT:?set the same physical project path}" &&
+test "$(docker image inspect --format '{{.Id}}' ccbox:local-review)" = "$CCBOX_IMAGE" &&
+CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
+```
+
+Orca may start with a different environment. Configure each native client separately with the same image ID, launcher and project profile. Use the [per-client instructions](docs/operations.md) and verify the child before real dispatch. `CCBOX_ORCA=1` enables integration only in a supported local Orca terminal.
+
+Sign in only when ready. Use **the same physical directory, agent and profile flag** for both commands. A linked checkout can have a different profile. For a shared per-client profile omit `--isolated` from both commands and from that launcher in Orca. Shared authentication and history then span projects. Optional clients need their own reviewed image and matching image check.
+
+| Client | First login | Launch |
+| --- | --- | --- |
+| Claude Code | `"$CCBOX" login --isolated --agent claude` | `"$CCBOX" --isolated --agent claude` |
+| Codex CLI | `"$CCBOX" login --isolated --agent codex` | `"$CCBOX" --isolated --agent codex` |
+| Antigravity | `"$CCBOX" login --isolated --agent agy` | `"$CCBOX" --isolated --agent agy` |
+| Cursor | `"$CCBOX" login --isolated --agent cursor` | `"$CCBOX" --isolated --agent cursor` |
+
+New Claude profiles start with `remoteControlAtStartup: false`. Normal launches and native assignments do not request Remote Control. Existing settings take precedence, including an earlier opt-in. The user can still choose `/rc`, `/remote-control`, an explicit `"$CCBOX" serve --isolated --agent claude`, or automatic connection in their own profile. Check client and account support. Remote access can expose work and actions. The default approval mode remains `bypassPermissions`. Review trust, mounts and permissions separately before continuing.
+
+## Assign and adjust
+
+Inside a managed session, check `orca team me` and the employee's SID. Only a direct manager can apply a change to a verified Codex session started with `--model-control session`. Choose a listed model and a compatible level. Use a unique request key.
+
+```sh
+orca team model list codex
+orca team model show "$SID"
+orca team model set "$SID" --request tune-01 --model "$MODEL" --effort high
+orca team model check "$SID" --request tune-01
+```
+
+A queued change waits for a safe boundary. Check the next answered turn. A canceled or aborted turn supplies no success evidence. Other clients can start with a model choice and require an explicit handover for a change. A replacement is a new session. See [support and examples](docs/team-controls.md), [team permissions](docs/team.md) and [native review](docs/native-review.md).
+
+For upgrades, rollback and removing only the verified link, follow [host operations](docs/operations.md). Avoid broad cleanup with shared resources. The host help and container guide are primarily in Chinese. Review [contributing](CONTRIBUTING.md) and [third-party software](THIRD_PARTY.md) before distributing anything.

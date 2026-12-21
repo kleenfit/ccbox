@@ -233,7 +233,7 @@ def _attempt(s, r, host, pin, source, dispatch=None):
     worker = owned_rows[0]
     c = worker["custody"]
     require(worker["creator"] == r["id"]
-            and not any(worker.get(k) for k in ("pending", "mailPending", "stopFence", "stopPlan", "continuing"))
+            and not any(worker.get(k) for k in ("pending", "mailPending", "stopFence", "stopPlan", "continuing", "abandonFence"))
             and c["run"] == pin["runId"] and c["task"] == source["id"] and c["owner"] == dispatch
             and c["coordinator"] == r["term"] and c["generation"] == pin["generation"]
             and c["endpoint"] == worker["instance"] and worker["common"] == r["common"]
@@ -427,7 +427,7 @@ def review(s, r, args):
     token(key)
     run = (r.get("reader") or {}).get("id")
     require(run and run != r.get("inheritedMail")
-            and not any(r.get(k) for k in ("busy", "pending", "stopFence", "stopPlan", "continuing"))
+            and not any(r.get(k) for k in ("busy", "pending", "stopFence", "continuing"))
             and r["role"] in ("leader", "director", "od"), "仅现任主管可审核本人 Run")
     host = verify(r, True)
     generation = org_mail.authorize(s, r, host, run)["consumer_generation"]
@@ -435,6 +435,8 @@ def review(s, r, args):
     require(key in rows, "任务不属于当前 Run")
     pins = [p for p in s.get("reviews", []) if p["runtime"] == r["runtime"] and p["runId"] == run]
     pin = next((p for p in pins if key in (p["taskId"], p.get("reviewId"))), None)
+    import org_fences
+    org_fences.review(s,r,rows,pin["taskId"] if pin else key)
     request = str(uuid.uuid4())
     if action == "open" and pin is None:
         require(not any(rows[key]["spec"] == p["spec"] for p in pins),

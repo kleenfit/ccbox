@@ -41,6 +41,10 @@ def outstanding(s, row, *, ending=None):
                and p.get("runId") == c.get("run") and p.get("taskId") == c.get("task")
                and c["dispatch"] not in p.get("returned", {})))]
     blockers = []
+    if row.get("abandonFence"):
+        op=s.get("abandonRequests",{}).get(row["abandonFence"]) or {}
+        blockers.append(("已撤派，原进程和挂载可能仍在" if op.get("state")=="abandoned"
+                         else "撤派结果未知，不得再发") + "，原主管 team abandon-check "+op.get("request","?"))
     if row.get("pending") and not (row["status"] == "closing" and
                                    row["pending"] == "已冻结，等待核实原容器退出"):
         blockers.append("待交接，原关系不授予控制权")
@@ -184,12 +188,17 @@ def _native(s, row, item, host, inventory, selected):
         if info["observation"]["status"] != "live" or not info["observation"].get("exactWorker"):
             item["unknown"].append("派发未结，员工在线身份未知")
         return
+    if state=="abandoned":
+        if not row.get("abandonFence"):
+            item["blockers"].append("撤派记录缺失，请核对原生请求和原终端，禁止推断已释放")
+        return
     item["blockers"].append(("已交付" if state == "succeeded" else "派发已结算") +
                             "未释放，保留留任或续单选择，禁止用 worker-stop 探测")
     if not selected or item["unknown"] or item["reviews"] or item["starts"]:
         return
     # Read-only preflight only. A real request must repeat the whole fence.
-    stop.require_free(creator)
+    stop.require_free(creator,scoped=True)
+    stop.fences.separate(s,creator,row)
     require(not creator.get("busy") and stop._target(s, creator, b) is row)
     db.eligible(s, creator)
     leader = db.verify(creator, True)
@@ -197,7 +206,7 @@ def _native(s, row, item, host, inventory, selected):
     org_mail.authorize(s, creator, leader, b["run"])
     proposal = stop.plan(s, creator, leader, stop.RELEASE, did, info,
                          ["orchestration", stop.RELEASE, "--dispatch", did])
-    stop._descendants(leader, did)
+    stop._descendants(leader, did, s=s)
     stop._terminals(s, leader, row, live=True)
     fresh = stop._show(leader, did)
     require(stop.cid_for(leader, row["term"]) == row["cid"] and stop._binding(fresh) == b
@@ -224,7 +233,7 @@ def _normal_exit(s, row, rec):
             and rec["previousEpoch"] == dep.get("epoch") and dep.get("children") == []
             and type(rec.get("exitCode")) is int and rec["exitCode"] == 0
             and all(type(t) in (int, float) and created <= t <= time.time() for t in (created, ended, exited))
-            and not any((r.get("stopPlan") or {}).get("target") == row["id"] or
+            and not any(any(p.get("target")==row["id"] for p in stop.fences.plans(r)) or
                         r.get("manager") == row["id"] or
                         (r.get("native") and r.get("creator") == row["id"] and not r.get("lastCloseout"))
                         for r in s["sessions"].values()))
@@ -271,6 +280,7 @@ def _item(s, row, selected, inventories, *, related=False):
                   reviewDecision=decision,
                   reviewApproved=(decision == "approved") if task.get("task") else None,
                   stopRequest=fields(plan, "id", "phase", "target", "sub", "releaseReceipt"),
+                  stopRequests=[stop.summary(p) for p in stop.fences.plans(row) if p.get("binding") and p.get("sub")],
                   frozen=[k for k in FENCES if row.get(k)], lastCloseout=row.get("lastCloseout"),
                   blockers=blockers, unknown=unknown, actions=actions, native=None)
     if legacy:
@@ -287,7 +297,9 @@ def _item(s, row, selected, inventories, *, related=False):
     elif status in ("closing", "lost") and not row.get("lastCloseout"):
         blockers.append("关闭未确认" if status == "closing" else "登记失联，不代表员工或容器退出")
     if plan and (not row.get("busy") or status != "active") and not legacy:
-        actions.append(dict(actor="Owner", action="stop-check", sid=sid, condition="仅复核原请求，可解除冻结"))
+        for entry in stop.fences.plans(row):
+            actions.append(dict(actor="Owner", action="stop-check", sid=sid, request=entry.get("id"),
+                                condition="仅复核这一笔原请求，可解除对应冻结"))
     if row.get("mailPending"):
         blockers.append("邮箱接任只转收信权，不转员工或停止权")
     if row.get("continuing"):

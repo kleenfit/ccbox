@@ -62,3 +62,9 @@ Only the current runner may retire its own test allocation. Files under `.testin
 ## Review checklist
 
 Use small commits and document behavior changes. Include the failing case and a successful next step. Run `git diff --check` in a Git checkout. Verify that scripts retain executable bits. Inspect all public commits for personal data, embedded links, unreviewed assets, hidden configuration, credentials, copied command output and service identifiers. Retain existing notices and document dependency changes. Do not include images, caches, raw telemetry, profile volumes or test workspaces. Keep the default CI read-only and do not test untrusted patches on a host with a production engine.
+
+## Native changes
+
+Follow [the agent instructions](AGENTS.md) and [the authority matrix](docs/native-review.md). Check all paths, including the explicit OD interface. Review permissions and receipts separately for read, consume, send, wake, interrupt, approve, deny, dispatch, close and release. Include a negative test and the next allowed action.
+
+An optional, local Node.js inventory comparison detects aliases and flags without executing a vendor program. The CI-compatible tests check data and permissions offline. A version match cannot prove runtime semantics. A separate operator controls any native integration test. The historical CLI fixture preserves its original prompts solely for compatibility comparison. Only the four reviewed consent lines may differ, with the complete launch argument vectors still compared.

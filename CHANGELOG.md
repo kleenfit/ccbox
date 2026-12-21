@@ -23,3 +23,11 @@ This is a reconstructed sequence for review. Each entry groups changes up to a d
 ## Candidate-only work
 
 The first three review steps restrict build inputs, add offline checks and document setup. The installation update pins the base and frontend, makes both vendor installers independent opt-ins and reports the clients actually installed. The CLI comparison uses a reviewed version of stage 1. The two-writer regression reconstructs stage 12 modules from checked fixture bytes. Both work without a Git directory. See [validation](CONTRIBUTING.md) and [distribution status](THIRD_PARTY.md).
+
+## Session and handover candidate
+
+- Added per-employee launch choices, original request checks and opt-in Codex session changes with next-turn evidence. Updated continuation and recovery checks preserve original identities.
+- Ordinary notifications use native mail. Direct managers can request handover, distinguish an interrupt from stop, deny one pending prompt, or explicitly withdraw a dispatch. Outstanding stop evidence stays scoped to related work.
+- Explicit OD host queries are narrower. Managed aliases use normal checks. Read [operation examples](docs/team-controls.md) and [the review matrix](docs/native-review.md) before upgrading.
+- New Claude profiles opt out of automatic Remote Control. Existing files, manual use and approval settings are preserved. Login and service prompts now explain choices. Install instructions keep image and project selection explicit.
+- Offline checks cover the above boundaries and previous-writer compatibility. Tests do not provision accounts or verify a hosted service.

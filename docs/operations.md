@@ -6,7 +6,7 @@
 
 Use a dedicated, user-owned physical directory. Avoid shared writers, path aliases and commas or quotes in mount paths. Keep the application, projects and credential stores separate. The local launcher needs Bash, system Git and system Python. The maintenance tools require Python 3.11 or newer with `-IB`. The full suite uses macOS sandbox-exec, mount and lsof. Actual operation needs a local Docker Desktop engine with Linux containers and permission to mount the intended project. Do not use a remote Docker context.
 
-From the reviewed source, run `python3 -IB tools/install.py --dry-run`, inspect both paths and then use `python3 -IB tools/install.py --apply` only for a fresh account entry. `--apply` checks HOME against the account and refuses existing files or links. The command creates a symlink and missing private parent directories. Check `command -v ccbox` and the exact link target before continuing. Use the full path to the reviewed launcher if you prefer no PATH changes.
+Review the installer in the source tree. The installation step follows the build and account-free test below. A clean account entry is required. The installer cannot overwrite another installation.
 
 ## Build separately
 
@@ -65,22 +65,69 @@ CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
 
 Check the two versions, help output and clean exit. For a shell check, run `"$CCBOX" shell --isolated --agent codex`, verify `id -u` prints `1000` and `pwd` matches the chosen project, then type `exit`. Check that the trial containers have exited. Keep or retire only profiles whose identity and ownership you have confirmed. If a client asks to authenticate during these checks, stop. A successful version check gives no account or model result.
 
+## Install from the reviewed source
+
+Run each step separately and stop at any failure. Start with the source path saved above and the same shell. Review the paths the installer prints. Skip installation if the link or another entry already exists.
+
+```sh
+cd "${CCBOX%/ccbox}"
+python3 -IB tools/install.py --dry-run
+```
+
+Create a new account entry only once, after reviewing the plan.
+
+```sh
+python3 -IB tools/install.py --apply
+```
+
+For **every fresh terminal**, set `PROJECT` to the physical working directory and `REVIEWED_IMAGE` to the full `sha256` ID you recorded after reviewing your build. This checks the review tag against that ID, selects the image directly and restores the bridge setting. Stop on a mismatch or if the preview lists a different image. The installer does not persist environment variables. No `ccbox:latest` tag is needed.
+
+```sh
+export CCBOX="$HOME/.local/bin/ccbox"
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" CCBOX_ORCA=1
+cd "${PROJECT:?set the same physical project path}" &&
+test "$(docker image inspect --format '{{.Id}}' ccbox:local-review)" = "$CCBOX_IMAGE" &&
+CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
+```
+
+For another reviewed variant, substitute the corresponding local tag in the comparison and set its full ID. If a check fails, stop before login. Use absolute paths for the launcher and your project. Inspect `"$CCBOX" --help` to check the selected installation.
+
+### Select the same image in Orca
+
+First check that `command -v orca` and `command -v docker` resolve to trusted executables in the actual terminal environment. Without the CLI the launcher can start a plain session with no bridge. A desktop process may start with a fresh environment and forget a terminal export. Use one reviewed, owner-controlled launcher for each client. With a supported local Orca integration, use the following small executable file as the profile command. Create it outside projects in a private directory, set its mode to 0700 and replace the capitalized placeholder with only the reviewed ID's 64 lowercase hexadecimal digits. Use the review tag for that build in the comparison. Verify the link points at your reviewed source first. Do not embed credentials.
+
+```sh
+#!/bin/sh
+set -eu
+export CCBOX_ORCA=1 CCBOX_IMAGE=sha256:REPLACE_WITH_REVIEWED_HEX
+test "$(docker image inspect --format '{{.Id}}' ccbox:local-review)" = "$CCBOX_IMAGE" || exit 1
+exec "$HOME/.local/bin/ccbox" --isolated "$@"
+```
+
+Set the client arguments separately, for example `--agent codex --` or `--agent claude --`. Do not add remote control, prompts, approval overrides or model defaults for this test. Verify the command in an isolated project with a preview, and check actual nested profile selection, image IDs and role with `orca team me` before granting access. This profile recipe is for local environments that allow an executable plus arguments. Other integrations need independent validation. Avoid creating an alias named after a host tool. The wrapper selects the bridge without changing settings on existing sessions. A plain terminal has no Orca identity. Strict mode disables the bridge.
+
+先用 `command -v orca` 和 `command -v docker` 核实实际启动环境。缺少 Orca CLI 时，普通会话可启动，桥不会接入。Orca 桌面端可能不读终端变量。把上面的脚本放到业务目录之外的个人受保护位置，权限设为 0700。把占位符换成已核实的 64 位小写十六进制值，保留前缀。每个客户端分别选该脚本和对应参数。先在隔离环境核对父级和每个派工的实际镜像与卷。已有会话不会改变。没有核实子进程配置前不要派活。
+
 ## Minimal use
 
-Use an empty, non-sensitive project. Review `CCBOX_ORCA=0 CCBOX_DRYRUN=1 ccbox --agent codex -- --help` first. For a separate project profile, use `--isolated` on both login and launch. The default profile is shared across projects for a given client. Verify each subordinate launch independently. Do not assume a parent's isolated profile will be inherited.
+Sign in only when ready. Use **the same physical directory, agent and profile flag** for both commands. A linked checkout can have a different profile. For a shared per-client profile omit `--isolated` from both commands and from that launcher in Orca. Shared authentication and history then span projects. Optional clients need their own reviewed image and matching image check.
 
 | Client | First login | Launch |
 | --- | --- | --- |
-| Claude Code | `ccbox login --isolated` | `ccbox --isolated` |
-| Codex CLI | `ccbox login --agent codex --isolated` | `ccbox --agent codex --isolated` |
-| Antigravity | `ccbox login --agent agy --isolated` | `ccbox --agent agy --isolated` |
-| Cursor | `ccbox login --agent cursor --isolated` | `ccbox --agent cursor --isolated` |
+| Claude Code | `"$CCBOX" login --isolated --agent claude` | `"$CCBOX" --isolated --agent claude` |
+| Codex CLI | `"$CCBOX" login --isolated --agent codex` | `"$CCBOX" --isolated --agent codex` |
+| Antigravity | `"$CCBOX" login --isolated --agent agy` | `"$CCBOX" --isolated --agent agy` |
+| Cursor | `"$CCBOX" login --isolated --agent cursor` | `"$CCBOX" --isolated --agent cursor` |
+
+New Claude profiles start with `remoteControlAtStartup: false`. Normal launches and native assignments do not request Remote Control. Existing settings take precedence, including an earlier opt-in. The user can still choose `/rc`, `/remote-control`, an explicit `"$CCBOX" serve --isolated --agent claude`, or automatic connection in their own profile. Check client and account support. Remote access can expose work and actions. The default approval mode remains `bypassPermissions`. Review trust, mounts and permissions separately before continuing.
+
+To change the automatic connection choice later, use a trusted shell in the same project and profile, for example `"$CCBOX" shell --isolated --agent claude`. Review the existing Claude settings and change only `remoteControlAtStartup` to the JSON boolean `true` or `false` if you choose. Leave managed policies and approval preferences intact. The seed only applies when the file is absent. An explicit service uses a restart policy and bypasses approval prompts. Check its identity before use. For a verified service created by you, use the matching project's stop operation when finished. No online connection is required for the offline checks.
 
 Follow only the selected provider's prompts. Review data use, trust, approvals and remote control before accepting anything. Do not send authorization links or codes to an agent. Container authentication files, history and configuration may persist after exit. Keep sensitive input out of project files and command lines.
 
 By default the selected project is writable. Add `-r "$ASSETS"` for read-only input and `-w "$OUTPUT"` only for a required output directory. Inspect automatic mounts of the Git common directory and sibling worktrees. Configuration copies under `pins` may contain sensitive Git data. Retain them while containers depend on them. No action should expose a user's whole home, system directories, app internals, login stores or control sockets. `--strict` and `serve` are Claude-only. The former disables Orca access. Remote control requires a separate risk review.
 
-Interactive Codex starts with a separate background service policy enabled by default. `ccbox --agent codex --codex-isolation off` follows native settings once. `ccbox lead defaults codex-isolation on` selects the default for new or restored sessions. Check client support for `--no-daemon`. Existing processes do not change.
+Interactive Codex starts with a separate background service policy enabled by default. `"$CCBOX" --isolated --agent codex --codex-isolation off` follows native settings once. `"$CCBOX" lead defaults codex-isolation on` selects the default for new or restored sessions. Check client support for `--no-daemon`. Existing processes do not change.
 
 ## Upgrade and rollback
 
@@ -92,4 +139,4 @@ For a managed deployment, `python3 -IB tools/release_diagnose.py` is a host-only
 
 ## Remove the entry
 
-Stop new launches and inspect outstanding work first. If only the launcher link is disposable, verify its physical target against your own installation record and remove just that link. Leave profiles, worktrees, rollback files and active processes intact. `CCBOX_DRYRUN=1 ccbox uninstall` previews broader Docker actions. An actual `uninstall` can force-remove all labeled containers, the selected image and the network and can separately delete login volumes. Avoid it on a shared engine. Handle logout, backups and profile retirement as separate owner decisions. See [security guidance](../SECURITY.md).
+Stop new launches and inspect outstanding work first. If only the launcher link is disposable, verify its physical target against your own installation record and remove just that link. Leave profiles, worktrees, rollback files and active processes intact. `CCBOX_DRYRUN=1 "$CCBOX" uninstall` previews broader Docker actions. An actual `uninstall` can force-remove all labeled containers, the selected image and the network and can separately delete login volumes. Avoid it on a shared engine. Handle logout, backups and profile retirement as separate owner decisions. See [security guidance](../SECURITY.md).

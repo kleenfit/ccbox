@@ -54,7 +54,8 @@ class Continue(unittest.TestCase):
             return stack.enter_context(patch.object(module,name,return_value=result))
         stub(cont,"Host",self.host)
         stub(cont,"verify",self.host)
-        self.before=stub(cont,"before")
+        self.before=stub(cont,"before","delivery")
+        self.approval=stub(cont,"validate_delivery","delivery")
         self.inventory=stub(cont,"inventory","unchanged")
         self.live=stub(cont,"live",dict(proof="p"))
         self.commit=stub(cont,"commit")
@@ -143,6 +144,77 @@ class Continue(unittest.TestCase):
         self.assertEqual(self.calls.count("worker-start"),1)
         self.assertEqual(self.w["custody"]["owner"],"d2")
 
+    def test_verified_claude_retains_identity_and_receipt(self):
+        self.w["agent"]=self.orig["agent"]=self.orig["requested"]["agent"]="claude"
+        self.start["launch"]["effective"]["agent"]="claude"
+        old=(self.w["id"],self.w["cid"],self.w["instance"],self.w["term"],self.w["tree"])
+        result=self.run_order()
+        self.assertEqual(result["state"],"confirmed")
+        self.assertEqual(old,tuple(self.w[k] for k in ("id","cid","instance","term","tree")))
+        self.assertEqual(self.calls.count("worker-start"),1)
+        self.assertEqual(result,self.recover())
+
+    def test_verified_fixed_leader_under_original_director(self):
+        self.a.update(native=True,fixed=dict(dispatch="ctx_M"),custody=dict(dispatch="ctx_M"))
+        self.info["dispatch"]["creatorDispatchId"]="ctx_M"
+        with patch("org_state.fixed_chain") as chain:
+            self.assertEqual(self.run_order()["state"],"confirmed")
+            self.assertTrue(chain.called)
+            self.assertEqual(self.calls.count("worker-start"),1)
+
+    def test_changed_delivery_before_send_does_not_freeze_the_original(self):
+        self.before.side_effect=["decision", "reopened"]
+        self.assertRaises(Refused,self.run_order)
+        self.assertNotIn("worker-start",self.calls)
+        self.assertEqual(self.recover()["state"],"not-issued")
+        for row in self.w,self.a:
+            self.assertNotIn("continuing",row)
+
+    def test_after_issue_only_recover_matching_delivery(self):
+        self.approval.return_value="changed"
+        self.assertRaises(Refused,self.run_order)
+        self.assertRaises(Refused,self.recover)
+        self.assertEqual(self.w["continuing"],"M/two")
+        self.approval.return_value="delivery"
+        self.assertEqual(self.recover()["state"],"confirmed")
+        self.assertEqual(self.calls.count("worker-start"),1)
+
+    def test_no_renewal_via_conversation_name_or_legacy_authority(self):
+        for agent in ("cursor","antigravity"):
+            with patch.dict(self.w,agent=agent),patch.dict(self.orig,agent=agent):
+                self.assertRaises(Refused,self.run_order)
+        self.a.update(native=True,fixed=dict(dispatch="ctx_M"),custody=dict(dispatch="ctx_M"))
+        self.info["dispatch"]["creatorDispatchId"]="ctx_M"
+        with patch("org_state.fixed_chain",side_effect=Refused("former manager")):
+            self.assertRaises(Refused,self.run_order)
+        self.assertNotIn("worker-start",self.calls)
+
+    def test_claude_live_requires_untouched_dialog_policy_and_original_identity(self):
+        self.orig["agent"]=self.w["agent"]="claude"
+        proof=dict(sessionId="known",version="2.1.346",writer=[7,9,11,13,15],isolated=None,
+                   turn="turn",idle=True,process=dict(bypass=False,start=9),
+                   observed=dict(model="claude-sonnet-example",effort="high",answered=True))
+        self.w["recovery"]=rec=dict(verified=True,model="sonnet",effort="high",volume="v",delegated=[],
+            initialTurn=proof["turn"],initialObserved=dict(proof["observed"]),
+            **{k:proof[k] for k in ("process","writer","version","sessionId","isolated")})
+        def load(priv):
+            row=self.w if priv=="test" else self.a
+            return dict(common=row["common"],terminal=row["term"],project=row["project"],
+                        mode="run",agent="claude",recovery=rec)
+        def call(accepting=True):
+            return REAL_LIVE(self.host,self.a,self.w,self.orig,[],accepting=accepting)
+        with patch.object(cont,"launch_data",side_effect=load),patch.object(cont.grant_dispatch,"inspect",return_value={}), \
+             patch.object(cont.recovery,"match_runtime"),patch.object(cont.recovery,"container",return_value={}), \
+             patch.object(cont.recovery,"probe",return_value=proof):
+            initial=call()
+            for key,value in (("idle",False),("turn","drift"),("process",dict(bypass=True,start=9)),
+                              ("writer",[7,1]),("observed",dict(proof["observed"],answered=False)),
+                              ("observed",dict(proof["observed"],effort="low"))):
+                with self.subTest(key=key),patch.dict(proof,{key:value}):
+                    self.assertRaises(Refused,call)
+            with patch.dict(proof,idle=False,observed=dict(proof["observed"],answered=False,id="next")):
+                self.assertEqual(call(False),initial)
+
     def test_wrong_request_appointment_or_generation(self):
         for field,value in (("managerEpoch","old"),("pending","frozen"),("creator","old"),
                             ("busy",True),("manager","X"),("role","leader"),("agent","claude")):
@@ -178,7 +250,7 @@ class Continue(unittest.TestCase):
         def load(priv):
             row=self.w if priv=="test" else self.a
             return dict(common=row["common"],terminal=row["term"],project=row["project"],
-                        recovery=self.w["recovery"])
+                        mode="run",agent="codex",recovery=self.w["recovery"])
         with patch.object(cont,"launch_data",side_effect=load),patch.object(cont,"live",REAL_LIVE):
             with self.assertRaisesRegex(Refused,"缩权"):
                 self.run_order()

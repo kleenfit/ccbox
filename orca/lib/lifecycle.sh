@@ -147,7 +147,14 @@ release_after_stop() {
     *) return 1 ;;
   esac
   check_binding supplement "$OWN_DISPATCH" && is_lead && stop_check supplement || return 1
-  orca_json "$PRIV/release.json" orchestration worker-release --dispatch "$OWN_DISPATCH" --json --full
+  if [ -n "${TEAM:-}" ]; then
+    local release_key
+    release_key="$(cat "$PRIV/err")"
+    ok_id "$release_key" || return 1
+    orca_json "$PRIV/release.json" orchestration worker-release --dispatch "$OWN_DISPATCH" --retry-request "$release_key" --json --full
+  else
+    orca_json "$PRIV/release.json" orchestration worker-release --dispatch "$OWN_DISPATCH" --json --full
+  fi
   [ "$RC" -eq 0 ] || return 1
   container_note "派发已停止，已追加一次 worker-release，正在核对终端和容器。"
 }
@@ -192,7 +199,10 @@ prepare_stop() {
     OWN_WHY="停止范围未核实，未执行。$(head -c 512 "$PRIV/err")"
     return 1
   fi
-  FINAL=(orchestration "$OWN_SUB" --dispatch "$OWN_DISPATCH" --environment local --json --full)
+  local key
+  key="$(cat "$PRIV/err")"
+  ok_id "$key" || { OWN_WHY="回收请求号不明，请复核原操作"; return 1; }
+  FINAL=(orchestration "$OWN_SUB" --dispatch "$OWN_DISPATCH" --retry-request "$key" --environment local --json --full)
 }
 
 stop_check() {
@@ -209,7 +219,7 @@ confirm_worker_container() {
   if [ -n "${TEAM:-}" ]; then
     if [ "$RC" != 0 ]; then
       CONFIRM_RC=75
-      container_note "原请求回执不明。请 Owner 执行 ccbox lead stop-check $(cat "$PRIV/team-id")，勿重试。"
+      container_note "原请求回执不明。请用 orca team stop-check，必要时请 Owner 执行 ccbox lead stop-check $(cat "$PRIV/team-id")，勿重试。"
       return 0
     fi
     stop_check receipt || return 0

@@ -368,7 +368,7 @@ class RealPTY(unittest.TestCase):
         self.assertIn("会话  b", self.frame(b"\x1b[C"))
         self.assertIn("会话  c", self.frame(b"\x1b[C"))
         self.assertIn("会话  b", self.frame(b"\x1b[A"))
-        self.assertIn("完整 Orca 可执行", self.frame(b"D"))
+        self.assertIn("OD 可跨项目管理和查询", self.frame(b"D"))
         self.assertIn("已取消", self.frame(b"\x1b"))
         self.assertIn("拟改为", self.frame(b"O"))
         self.assertIn("已核实 b od", self.frame(b"\r"))

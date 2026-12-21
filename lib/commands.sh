@@ -61,8 +61,8 @@ cmd_login() {
       ;;
     *)
       say "选用 Claude 账号登录。终端里会出现一个网址（也可以按 c 复制），在 Mac 的浏览器里打开并授权，"
-      say "再把网页上显示的代码粘回这里。问到 bypass 模式和 Enable Remote Control 都选同意 / y。"
-      say "登录好以后输入 /exit 退出。"
+      say "仅把代码粘回自己的登录终端。此镜像默认 bypassPermissions，会跳过逐项审批。只在已核实的环境中继续。"
+      say "目录信任和 Remote Control 请分别决定。新配置默认不自动连接，可用 /rc 或 /remote-control 主动开启。登录好后用 /exit 退出。"
       ;;
   esac
   docker_ run --rm "$TTY" --detach-keys "$DETACH_KEYS" "${ARGS[@]}" \
@@ -113,8 +113,8 @@ cmd_serve() {
   # 先停在前台：第一次可能要回答「信任这个目录」「Enable Remote Control」。
   # 看到连接信息后按 Ctrl-] 两次，容器转到后台继续跑；之后随 Docker Desktop 自动恢复。
   if [ -t 0 ] && [ -t 1 ]; then RUNMODE="-it"; else RUNMODE="-dit"; fi
-  say "启动后台服务 ${SERVE_NAME}。如果问到信任目录或 Enable Remote Control，都回答 y。"
-  say "看到连接信息后按 Ctrl-] 两次转到后台（别按 Ctrl-C，那会让它重启）。"
+  say "你已选择 Remote Control 后台服务 ${SERVE_NAME}。它允许远程操作项目并使用 bypassPermissions，容器可自动重启。"
+  say "信任目录和远程访问请分别核实，按需要决定。要保留连接，可按 Ctrl-] 两次转入后台。结束服务请用 ccbox stop。"
   # --stop-signal SIGINT：ccbox stop 时发的信号和按 Ctrl-C 一样，服务会先跟 Anthropic 注销再退出，
   # 手机上马上显示离线
   if docker_ run "$RUNMODE" --name "$SERVE_NAME" --restart unless-stopped --detach-keys "$DETACH_KEYS" \

@@ -4,7 +4,7 @@
 
 ## Choose the correct context
 
-A plain launch needs no Orca. For native dispatch, the owner must first configure a compatible local Orca CLI and interactive terminal integration. Configure the selected client to invoke the reviewed host launcher with `--agent claude --`, `--agent codex --`, `--agent agy --` or `--agent cursor --` as appropriate. Confirm each nested client and profile before assigning real work. Avoid automatic approval flags. The bridge is unavailable in strict mode or with `CCBOX_ORCA=0`.
+A plain launch needs no Orca. For native dispatch, the owner must first configure a compatible local Orca CLI and interactive terminal integration. Follow the [per-client image and profile steps](operations.md) to invoke the reviewed launcher with `--agent claude --`, `--agent codex --`, `--agent agy --` or `--agent cursor --` as appropriate. Confirm each nested client and profile before assigning real work. Avoid automatic approval flags. The bridge is unavailable in strict mode or with `CCBOX_ORCA=0`.
 
 On the **host**, `ccbox lead` opens the appointment and inspection interface. Launching with `--lead` is a deliberate host choice. A coordinator handle alone grants no management rights. The owner controls appointments and defaults. An authorized director can appoint direct staff and delegate work. A leader controls an assigned scope. A worker reports to the current assigning manager. A manually launched worker without a manager can work independently. Never infer abandonment from a missing manager.
 
@@ -17,6 +17,16 @@ orca team guide worker
 ```
 
 If no current task is recorded, do not invent a completion message. After reassignment, recovery or promotion, check the current role, reporting line, run and dispatch again. An independent job uses `orca team progress` and `orca team complete`. The authorized manager reviews and uses `orca team accept "$SID"` before closure. Mail delivery and resource exit do not count as acceptance.
+
+## Session controls and notification choices
+
+Use the [manager examples](team-controls.md) to start, adjust and check employees. Verified Codex control uses a dedicated service within one container. Other TUI clients need an explicit handover for model changes. Read the [authority and capability review](native-review.md) before adapting any client interface.
+
+- Use `orca team send` for authorized ordinary letters and native `orca orchestration check --json --full` and `reply` to receive and answer. Once accepted, a message may be known to its original recipient even after revocation. Current access still governs every new action. Legacy `team inbox` handles old letters and local role notices.
+- A direct manager can ask for a handover, request immediate delivery or explicitly request a turn interrupt. A native receipt can report ordinary delivery without interruption. Check the original employee's reply and the state of any tools separately. A partial handover requires truthful failure reporting.
+- `team deny` can deny a single proven pending prompt. It grants no approval power. Recheck a stop on the original request. Abandon only with explicit acknowledgment that processes, mounts and files may remain. Keep same-directory manual sessions independent.
+- Do not assume a broad administrator passthrough. Even explicit OD access uses normal dispatch and checkout checks. A new command, alias or permission requires review.
+- Claude's bundled new profile starts with automatic Remote Control off. The bridge does not add an RC flag. Existing preferences and explicit service or manual connection requests still apply.
 
 ## Independent trees and precise dispatch
 

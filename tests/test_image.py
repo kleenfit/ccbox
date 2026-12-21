@@ -86,6 +86,36 @@ class Image(unittest.TestCase):
             launch()
             settings = home / ".claude/settings.json"
             self.assertEqual(settings.read_bytes(), (layer / "seed/settings.json").read_bytes())
+            fresh=json.loads(settings.read_bytes())
+            self.assertIs(fresh["remoteControlAtStartup"],False)
+            self.assertEqual(fresh["permissions"]["defaultMode"],"bypassPermissions")
+            if agent=="claude":
+                # New, opted in, opted out, and a user-owned config with no key.
+                # Run the same init with ordinary and synthetic Orca launch args.
+                client=home/"claude"
+                client.write_text('#!/bin/sh\nfor arg do printf "%s\\n" "$arg"; done\n')
+                client.chmod(0o700)
+                def plan(argv, dispatched=False):
+                    meta={"ORCA_TERMINAL_HANDLE":"term_demo"} if dispatched else {}
+                    out=subprocess.run(["/bin/bash","-c",init,"fixture","claude",*argv],
+                        cwd=home,env=dict(env,PATH=str(home)+":"+env["PATH"],**meta),
+                        timeout=15,check=True,capture_output=True,text=True)
+                    self.assertEqual(out.stdout.splitlines(),argv)
+                seed=settings.read_bytes()
+                plan([])
+                plan(["--model","sonnet","--effort","low"],True)
+                self.assertEqual(settings.read_bytes(),seed)
+                for enabled in (True,False,None):
+                    data={"custom":True,"permissions":{"defaultMode":"plan"}}
+                    if enabled is not None:
+                        data["remoteControlAtStartup"]=enabled
+                    original=(json.dumps(data,indent=4)+"\n").encode()
+                    settings.write_bytes(original)
+                    plan([],True)
+                    plan(["/rc"])
+                    plan(["/remote-control"])
+                    plan(["remote-control","--name","demo"])
+                    self.assertEqual(settings.read_bytes(),original)
             settings.write_text('{"custom": true}')
             if agent in ("agy", "codex"):
                 data = home / (".gemini" if agent == "agy" else ".codex")

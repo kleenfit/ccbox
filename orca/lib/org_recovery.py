@@ -12,6 +12,7 @@ import uuid
 
 sys.path.append(str(Path(__file__).resolve().parent))
 import org_policy as policy
+import model_choices as choices
 from org_state import ROOT, Local, commit, locked, marked, safe_env, verify
 from grant_dispatch import cid_for
 from worktree_dispatch import INSPECT, LABELS, docker
@@ -20,7 +21,7 @@ from worktree_host import Host, Refused, decode, directory, require, selector, t
 CLIENT = {"codex": "codex", "claude": "claude", "antigravity": "agy", "cursor": "cursor-agent"}
 HOME = {"codex": ".codex", "claude": ".claude", "antigravity": ".gemini", "cursor": ".cursor"}
 RESUME = {"codex": "resume", "claude": "--resume", "antigravity": "--conversation", "cursor": "--resume"}
-EFFORT = ("low", "medium", "high", "xhigh", "max")
+EFFORT = choices.LEVELS["codex"]
 ERRORS = (OSError, Refused, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError)
 
 
@@ -29,7 +30,7 @@ def native_id(value):
         r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", value))
 
 
-def metadata(agent, volume, separate, isolation, ro, rw, args):
+def metadata(agent, volume, separate, isolation, ro, rw, args, *, origin=None):
     """Parse only a few known switches. Discard prompts, arbitrary -c, secrets and raw argv."""
     agent = "antigravity" if agent == "agy" else agent
     rec = dict(source="container", volume=volume, separate=separate, sessionId=None,
@@ -38,6 +39,11 @@ def metadata(agent, volume, separate, isolation, ro, rw, args):
                mounts=[["ro", p] for p in ro] + [["rw", p] for p in rw], delegated=[])
     keys = {"codex": ("resume",), "claude": ("--session-id","--resume","-r"),
             "antigravity": ("--conversation","--resume","-r"), "cursor": ("--resume",)}
+    def remember(field, value):
+        if rec[field] is not None:
+            rec.update(custom=True, duplicateSelection=True)
+        rec[field] = value
+    stock = set()
     i, awaiting_id = 0, False
     while i < len(args):
         flag, sep, val = args[i].partition("=")
@@ -65,6 +71,8 @@ def metadata(agent, volume, separate, isolation, ro, rw, args):
         if flag in ("--no-alt-screen","--disable-auto-update") or (
                 agent == "claude" and flag in ("-c","--continue")):
             continue
+        if agent == "antigravity" and flag in ("-model", "-effort"):
+            flag = "-" + flag
         if flag not in (*keys[agent], "--model","-m","--effort","--config","-c"):
             rec["custom"] = True
             continue
@@ -81,16 +89,25 @@ def metadata(agent, volume, separate, isolation, ro, rw, args):
                 rec["sessionId"] = val
             else:
                 rec["custom"] = True
-        elif flag in ("--model","-m") and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:/@\[\]-]{0,119}", val):
-            rec["model"] = val
-        elif flag == "--effort" and val in EFFORT:
-            rec["effort"] = val
+        elif flag in ("--model","-m") and choices.valid(val):
+            remember("model", val)
+        elif flag == "--effort" and val in choices.LEVELS[agent]:
+            remember("effort", val)
         elif flag in ("-c", "--config") and agent == "codex":
             effort = re.fullmatch(r'''model_reasoning_effort=["']?([a-z]+)["']?''', val)
-            if effort and effort[1] in EFFORT:
-                rec["effort"] = effort[1]
-            elif val != "check_for_update_on_startup=false":
-                rec["custom"] = True
+            model = re.fullmatch(r'''model=["']?([^"']+)["']?''', val)
+            if effort and effort[1] in (*EFFORT, "persistent"):
+                remember("effort", effort[1])
+            elif model and choices.valid(model[1]):
+                remember("model", model[1])
+            elif re.fullmatch(r'''service_tier=["']?(fast|priority|default|flex)["']?''', val):
+                # Preserve the original override on this launch only. No replay on recovery.
+                rec["tierOverride"] = True
+                rec["fast"] = "fast" in val or "priority" in val
+            else:
+                from codex_session import stock_option
+                if not stock_option(val,stock,origin=origin):
+                    rec["custom"] = True
         else:
             rec["custom"] = True
     return rec
@@ -135,7 +152,8 @@ def capture(row, host, launch):
 
 def probe(host, row, expected, mode):
     from session_probe import PROBE
-    if mode=="live" and row.get("native") and row["agent"]=="codex":
+    if mode=="live" and row["agent"] in ("codex","claude") and (row.get("native") or row.get("job")
+            or ((row.get("recovery") or {}).get("selection") or {}).get("control") == "session"):
         mode="continuation"
     out = docker(host,"exec","-u","dev",row["cid"],"/usr/bin/python3","-ISB","-X","utf8",
                  "-c", PROBE, row["agent"], row["project"], expected or "", mode)
@@ -160,6 +178,16 @@ def update(sid, cid, **changes):
         row = s["sessions"][sid]
         require(row["cid"]==cid)
         rec = row["recovery"]
+        controlled = (rec.get("selection") or {}).get("control") == "session"
+        if changes.get("verified") and (controlled or row.get("native") or row.get("job")):
+            # A second observation must not replace the original process, policy or model.
+            for name in ("sessionId","version","process","writer","channel","isolated"):
+                require(not rec.get(name) or changes.get(name)==rec[name],"专属客户端身份已变")
+            if controlled:
+                require(changes.get("channel") and changes.get("initialObserved") and changes.get("isolated"))
+            for name in ("initialTurn","initialObserved"):
+                if rec.get(name):
+                    changes.pop(name,None)
         if all(rec.get(k)==v for k,v in changes.items()):
             return
         rec.update(changes)
@@ -200,6 +228,7 @@ def watch(sid):
             # Never silently retarget after /new, /resume or /clear. If the
             # proof changes, suspend eligibility until the same writer returns.
             delay = 1
+            first_window = time.monotonic()+30
             expected = rec["sessionId"]
             verified = False
             while wait.poll() is None:
@@ -209,37 +238,68 @@ def watch(sid):
                     v = proof.get("version") or version
                     require(v and (not version or version==v) and re.fullmatch(r"[0-9a-zA-Z.+-]{1,64}",v))
                     expected = proof["sessionId"]
-                    if not verified:
+                    if not verified or (not rec.get("initialTurn") and proof.get("turn")):
                         update(sid,cid,sessionId=expected,version=v,verified=True,
                                process=proof.get("process"), writer=proof.get("writer"),
-                               initialTurn=proof.get("turn"),
+                               initialTurn=proof.get("turn"), initialObserved=proof.get("observed"),
+                               channel=proof.get("channel"),
                                isolated=proof.get("isolated") is True if row["agent"]=="codex" else None)
+                    if proof.get("turn"):
+                        rec.setdefault("initialTurn",proof["turn"])
                     verified = True
-                    delay = 60
+                    delay = (3 if proof.get("process") and not rec.get("initialTurn")
+                             and time.monotonic()<first_window else 60)
                 except ERRORS:
                     if verified and wait.poll() is None:
                         update(sid,cid,verified=False)
                         verified = False
-                try:
-                    wait.wait(timeout=delay)
-                except subprocess.TimeoutExpired:
-                    delay = 60 if verified else min(30,delay*2)
+                if (rec.get("selection") or {}).get("control") == "session":
+                    # The existing exit observer owns the only background retry
+                    # of an unissued request. Its local hint is never authority.
+                    end = time.monotonic()+delay
+                    while wait.poll() is None and time.monotonic() < end:
+                        try:
+                            wait.wait(timeout=min(1,max(.05,end-time.monotonic())))
+                        except subprocess.TimeoutExpired:
+                            if (Path(row["priv"])/"team-model").is_file():
+                                try:
+                                    from org_models import tick
+                                    tick(sid,cid)
+                                except ERRORS:
+                                    pass
+                else:
+                    try:
+                        wait.wait(timeout=delay)
+                    except subprocess.TimeoutExpired:
+                        pass
+                delay = 60 if verified else min(30,delay*2)
     finally:
         out = wait.communicate()[0].strip()
         if wait.returncode == 0 and out.isdigit():
             update(sid,cid,exitCode=int(out),exitAt=time.time())
 
 
+def resume_selection(rec):
+    basis = rec.get("modelBasis")
+    require(not rec.get("modelUncertain"),"模型变更回执未明，请先核实或交接")
+    if basis:
+        require(basis.get("confirmedTurn") and basis["session"] == rec["sessionId"],
+                "变更后没有已核实的回答，请交接，不猜测恢复模型")
+        return basis["desired"]
+    return {k:rec.get(k) for k in ("model","effort")}
+
+
 def resume_args(agent, rec):
+    rec = dict(rec, **resume_selection(rec))
     sid = rec.get("sessionId")
     require(agent in RESUME and native_id(sid), "缺少精确的原生会话号")
     args = []
     if rec.get("model"):
-        require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:/@\[\]-]{0,119}", rec["model"]))
+        require(choices.valid(rec["model"]))
         args.extend(["--model",rec["model"]])
     if rec.get("effort"):
         effort = rec["effort"]
-        require(effort in EFFORT and agent != "cursor")
+        require(effort in choices.LEVELS[agent] or (agent == "codex" and effort == "persistent"))
         args.extend(["-c",f'model_reasoning_effort="{effort}"'] if agent == "codex"
                     else ["--effort",effort])
     # Explicit flags from a previous launch are historical. A new launch
@@ -351,7 +411,9 @@ def decide(s, row):
         return blocked("退出未明","缺少原容器退出回执，请人工核实")
     if row["agent"] not in ("codex","claude"):
         return blocked("仅手工核实","缺少客户端写锁和历史证明，请核实原 ID 和配置卷")
-    if rec.get("custom"):
+    if rec.get("modelUncertain") or (rec.get("modelBasis") and not rec["modelBasis"].get("confirmedTurn")):
+        return blocked("选型未核实","保留原回执。未确认变更后的轮次，请核实或按原树交接")
+    if rec.get("custom") or rec.get("tierOverride"):
         return blocked("需人工核实","特殊参数或自定义配置不能自动重建")
     if not rec.get("verified") or not native_id(rec.get("sessionId")) or not rec.get("version"):
         return blocked("缺少证据","未核实原生会话 ID 或版本，不能按目录猜测")
@@ -376,6 +438,7 @@ def describe(s,row):
                 exitCode=rec.get("exitCode"), resumedBy=rec.get("resumedBy"), handedTo=rec.get("handedTo"),
                 verified=rec.get("verified"), isolated=rec.get("isolated"), model=rec.get("model"),
                 effort=rec.get("effort"), job=(row.get("job") or {}).get("id"),
+                resumeSelection=resume_selection(rec) if action=="resume" else None,
                 runtime=row.get("runtime"), instance=row.get("instance"), cid=row.get("cid"))
 
 
@@ -439,7 +502,8 @@ def authorize_resume(s, place, old, new):
             and not now.get("approvalOverride") and not new.get("manager") and not new.get("job")
             and all(old[k]==new[k] for k in ("runtime","tree","worktree","branch","common","project",
                                               "device","inode"))
-            and all(rec.get(k)==now.get(k) for k in ("model","effort","separate"))
+            and rec.get("separate")==now.get("separate")
+            and all(now.get(k)==v for k,v in resume_selection(rec).items())
             and all(rec[k]==now[k] for k in ("engine","volume","volumeIdentity","image","sessionId")),
             "恢复目标或原始环境发生变化")
     require(evidence(place,old)=="exited" and not place.native(old["term"]),

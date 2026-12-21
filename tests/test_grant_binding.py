@@ -105,6 +105,29 @@ class Binding(unittest.TestCase):
                     self.assertEqual(self.host.refresh.call_count, 2)
                     self.assertEqual(self.host.check_terminal.call_count, 2)
 
+    def test_model_and_effort_pinned_for_each_agent_and_checkout(self):
+        import model_choices
+        import org_recovery
+        for mode in ("current","new-child","existing"):
+            for agent in ("claude","codex","antigravity","cursor"):
+                with self.subTest(mode=mode,agent=agent):
+                    self.prepare(mode,agent)
+                    self.opts.update({"--model":"fixture-v1"})
+                    if agent != "cursor":
+                        self.opts["--effort"]="high"
+                    selection=model_choices.selected(self.opts,native=True)
+                    self.start["launch"]["requested"].update(selection)
+                    self.start["launch"]["effective"].update(selection)
+                    actual=model_choices.independent(self.opts,[])
+                    proof=org_recovery.metadata(agent,"fixture",True,None,[],[],actual)
+                    model_choices.match_launch(proof,selection,self.start["launch"]["effective"])
+                    self.assertEqual(self.bind()["terminal"],self.term)
+                    self.denied(self.start["launch"]["requested"],model="swapped",effort="low")
+                    with self.assertRaises(Refused):
+                        model_choices.match_launch(dict(proof,model="other"),selection)
+                    if mode=="new-child":
+                        self.denied(self.setup,effective="run")
+
     def test_request_and_dispatch(self):
         self.denied(self.req, state="completed", method="orchestration.send", requestId="wrong", receipt={})
         self.denied(self.req["receipt"]["accepted"], taskId="another", dispatchId="ctx_other")

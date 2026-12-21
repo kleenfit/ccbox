@@ -410,7 +410,7 @@ class Screen:
             elif role in ("director", "od"):
                 role = "director" if role == "od" else "od"
             else:
-                self.message = "只有 Director 可以切换完整 Orca"
+                self.message = "只有 Director 可切换 OD 权限"
                 return True
             if self.settings:
                 self.options[self.field()] = role
@@ -498,11 +498,11 @@ class Screen:
                 line(self.message)
             elif self.dirty() and (next_role == "od" or self.settings and any(
                     role == "od" and role != self.saved[key] for key, role in self.options.items())):
-                line("完整 Orca 可执行宿主操作，降级无法撤销")
+                line("OD 可跨项目管理和查询，降级无法撤销已发操作")
             elif self.dirty():
                 line("尚未提交    Enter 确认    Esc 取消")
             hints = [("↑↓客户端 空格统一" if self.settings else "↑↓选人 ←→层级") +
-                     " Tab职级 O/Shift+D 完整Orca",
+                     " Tab职级 O/Shift+D 切换OD",
                      "Enter 确认  Esc 取消  R 刷新  S 切页  Q 退出"]
         if width + 1 < MIN_WIDTH or height < MIN_HEIGHT or len(lines) + 2 > height:
             lines = [lines[0], "请放大终端后操作", "Q 退出"]

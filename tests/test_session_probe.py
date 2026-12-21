@@ -119,6 +119,31 @@ class SessionProbe(unittest.TestCase):
                          dict(sessionId=A, version="0.177.4", verified=True, isolated=True))
         self.assertEqual(self.run_probe(expected=B), NO)
 
+    def exited(self,proc,state):
+        stats=proc/"stat"
+        stats.write_text(stats.read_text().replace(") S ",") "+state+" "))
+
+    def test_defunct_tools_do_not_revoke_a_live_writer(self):
+        client=self.process()
+        self.writer(client)
+        for n,state in ((92,"Z"),(93,"X")):
+            self.exited(self.process(n,"task",parent=7,session=n,tty=0),state)
+        self.assertTrue(self.run_probe(expected=A)["verified"])
+        self.exited(client,"Z")
+        self.assertEqual(self.run_probe(expected=A),NO)
+
+    def test_dead_daemon_and_broken_stats_are_never_proof(self):
+        daemon=self.daemon()
+        other=self.process(123,"task",parent=41,session=123,tty=0)
+        self.exited(other,"Z")
+        self.assertTrue(self.run_probe(expected=A)["verified"])
+        saved=(other/"stat").read_bytes()
+        (other/"stat").write_bytes(b"123 (task) Z truncated")
+        self.assertEqual(self.run_probe(expected=A),NO)
+        (other/"stat").write_bytes(saved)
+        self.exited(daemon,"X")
+        self.assertEqual(self.run_probe(expected=A),NO)
+
     def test_npm_tui_and_unrelated_sibling(self):
         self.process(7, "node")
         self.writer(self.process(9, parent=7))
@@ -256,6 +281,44 @@ class SessionProbe(unittest.TestCase):
         self.logdir.symlink_to(new)
         self.assertEqual(self.run_probe(), NO)
         self.assertEqual(self.run_probe(mode="history", expected=A), NO)
+
+    def test_claude_continuation_binds_lease_executable_policy_and_last_turn(self):
+        self.process(7,"claude",args=("--model","sonnet","--effort","high"))
+        log=self.claude_session()
+        lease=self.claude/"sessions/7.json"
+        meta=json.loads(lease.read_text())
+        meta.update(kind="interactive",entrypoint="cli",version="2.1.346",procStart="12345",startedAt=42,
+                    status="waiting",waitingFor="dialog open")
+        lease.write_text(json.dumps(meta))
+        def append(kind,**fields):
+            with log.open("a") as stream:
+                print("\n"+json.dumps(dict(type=kind,sessionId=A,cwd=str(self.project),uuid=B,
+                      isSidechain=False,version="2.1.346",**fields)),end="",file=stream)
+        append("user",permissionMode="default",message=SECRET)
+        append("assistant",requestedModel="claude-sonnet-example",effort="high",perTurnEffort="high",
+               message=dict(model="claude-sonnet-example",stop_reason="end_turn",content=SECRET))
+        append("system",subtype="turn_duration")
+        call=lambda:self.run_probe("claude",A,"continuation")
+        blocked=call()
+        self.assertTrue(blocked["verified"] and not blocked["idle"])
+        meta.update(status="idle",waitingFor=None)
+        lease.write_text(json.dumps(meta))
+        ok=call()
+        self.assertTrue(ok["idle"] and ok["observed"]["answered"])
+        self.assertEqual(ok["observed"]["model"],"claude-sonnet-example")
+        self.assertEqual(ok["observed"]["effort"],"high")
+        self.assertEqual(ok["process"]["start"],12345)
+        self.assertFalse(ok["process"]["bypass"])
+        for key,value in (("kind","other"),("procStart","12346"),("sessionId",B),("entrypoint","sdk")):
+            lease.write_text(json.dumps(dict(meta,**{key:value})))
+            self.assertFalse(call().get("idle"))
+        lease.write_text(json.dumps(meta))
+        append("permission-mode",permissionMode="plan")
+        self.assertNotEqual(ok["turn"],call().get("turn"))
+        append("user",message=SECRET,permissionMode="plan")
+        self.assertFalse(call().get("idle"))
+        self.assertNotIn("observed",self.run_probe("claude",A))
+        self.assertEqual(self.run_probe("claude",B,"continuation"),NO)
 
     def test_claude_live_pid_and_transcript(self):
         self.process(7, "claude")

@@ -73,6 +73,12 @@ def commit(s):
             continue
         flag = Path(row["priv"]) / "team-unread"
         try:
+            hint = Path(row["priv"]) / "team-model"
+            if row.get("modelQueued"):
+                if not hint.exists():
+                    hint.touch(mode=0o600, exist_ok=False)
+            elif hint.exists():
+                hint.unlink()
             if sid in unread:
                 if not flag.exists():
                     flag.touch(mode=0o600, exist_ok=False)
@@ -348,8 +354,9 @@ def join(priv, runtime, instance, tree, manual):
                     leader = verify(r, True)
                     require(not r.get("pending") and not r.get("mailPending")
                             and not r.get("inheritedMail") and not r.get("continuing")
-                            and not r.get("stopPlan") and not r.get("stopFence")
-                            and r["common"] == row["common"])
+                            and not r.get("stopFence") and r["common"] == row["common"])
+                    import org_fences
+                    org_fences.separate(s,r,row)
                     if r["native"]:
                         import org_mail
                         fixed_chain(s,r,leader)
@@ -427,6 +434,8 @@ def public(row):
         result.update(extraMounts=extra, mountWarning="职级变化不会卸载现有目录，缩权请交接到新容器")
     if row.get("continuing") or row.get("stopPlan") or row.get("stopFence"):
         result["unresolved"] = "续单或回收结果待核实，禁止重发"
+    if row.get("abandonFence"):
+        result["unresolved"]="撤派或结果待核，原派发不再授权。保留文件，请原主管 team abandon-check"
     return result
 
 
@@ -438,11 +447,13 @@ def fixed_chain(s,row,host,appoint=False):
     require(manager and manager["id"] == row["creator"] and not manager["native"]
             and manager["role"] in ("director","od") and not manager.get("pending")
             and manager["runtime"] == row["runtime"] and manager["common"] == row["common"]
-            and not manager.get("inheritedMail") and not manager.get("stopPlan") and not manager.get("continuing")
+            and not manager.get("inheritedMail") and not manager.get("stopFence") and not manager.get("continuing")
             and row.get("managerEpoch")==manager["epoch"] and not row.get("pending")
             and not row.get("mailPending") and not row.get("continuedFrom")
             and c["coordinator"] == manager["term"] and c["owner"] == c["dispatch"]
             and c["endpoint"] == row["instance"], "固定团队创建链已变，请先核对交接")
+    import org_fences
+    org_fences.separate(s,manager,row)
     upstream = verify(manager,True)
     run = org_mail.authorize(s, manager, upstream, c["run"])
     info = org_mail.active(host,row)
@@ -462,6 +473,7 @@ def fixed_chain(s,row,host,appoint=False):
 
 
 def eligible(s,row):
+    require(not row.get("abandonFence"),"撤派或结果待核，原派发不再授权")
     require(not row.get("pending") and not row.get("mailPending")
             and not row.get("inheritedMail"), "待交接或仅限收信，禁止管理")
     if row["native"] and row["role"]!="worker":
@@ -472,6 +484,9 @@ def change(s, actor, target, role, manager="auto"):
     before = {k: policy._snapshot(r) for k, r in s["sessions"].items()}
     terms = {k: r.get("managerEpoch") for k, r in s["sessions"].items()}
     employee = s["sessions"][target]
+    if role!=employee["role"] or manager not in ("auto",employee.get("manager")):
+        from org_direct import before_change
+        before_change(s,employee,role)
     fixed = None
     if (employee["native"] and employee.get("managerEpoch") and employee["role"]=="worker"
             and role=="leader" and manager in ("auto",employee["manager"])
@@ -488,7 +503,9 @@ def change(s, actor, target, role, manager="auto"):
         verify(r, True)
         prior = before[r["id"]]["manager"]
         if prior:
-            require(not any(s["sessions"][prior].get(k) for k in ("busy","stopPlan","continuing")),
+            import org_fences
+            org_fences.separate(s,s["sessions"][prior],r)
+            require(not any(s["sessions"][prior].get(k) for k in ("busy","continuing")),
                     "原主管指令仍在执行")
             verify(s["sessions"][prior], True)
         if r.get("manager"):
