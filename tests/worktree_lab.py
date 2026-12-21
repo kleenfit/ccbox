@@ -57,6 +57,8 @@ class Lab(unittest.TestCase):
         self.env = dict(
             PATH=f"{Path(sys.executable).parent}:/usr/bin:/bin:/usr/sbin:/sbin",
             HOME=str(home), TMPDIR=str(home), LAB=str(self.lab),
+            # Keep Apple's Git tool lookup cache outside the simulated project.
+            xcrun_db=str(home / "xcrun_db"),
             GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=str(home),
             GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
             GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_EMAIL="test@example.invalid",

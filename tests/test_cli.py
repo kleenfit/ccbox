@@ -38,7 +38,9 @@ class CLI(unittest.TestCase):
         self.calls = self.home / "calls"
         self.bin.mkdir(parents=True)
         self.project.mkdir()
+        # Both launchers use this case's Apple tool cache. Compare stderr verbatim.
         self.env = dict(PATH=f"{self.bin}:/usr/bin:/bin", HOME=str(self.home),
+                        xcrun_db=str(self.root / "xcrun_db"),
                         TMPDIR=str(self.home), GIT_CEILING_DIRECTORIES=str(self.root),
                         CCBOX_DRYRUN="1", LC_ALL="C",
                         GIT_CONFIG_NOSYSTEM="1", TERM="xterm")
