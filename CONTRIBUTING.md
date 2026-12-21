@@ -1,6 +1,6 @@
-# Working on a local copy
+# Contributing to ccbox
 
-Read [the trust boundary](SECURITY.md) and [the distribution status](THIRD_PARTY.md) before sharing work. There is no designated public submission channel yet. Keep patches local until the owner has approved attribution, rights and a destination.
+Read the [security guidance](SECURITY.md), [license](LICENSE) and [third-party notices](THIRD_PARTY.md). Keep examples reproducible with synthetic data. Include the behavior you changed, the smallest case that demonstrates it and the checks you ran. Preserve attribution for any code you reuse.
 
 ## Validate a change
 

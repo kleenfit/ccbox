@@ -2,9 +2,18 @@
 
 [English](README.md) · [宿主操作](docs/operations.md) · [团队与工作树](docs/team.md) · [变更历史](CHANGELOG.md)
 
-ccbox 让 Mac 上的本地项目在 Linux 容器内使用 Claude Code、Codex CLI、Antigravity 或 Cursor。宿主准备挂载和 Git 保护，容器提供通用指南。普通项目无需逐仓安装规则。使用团队派工时才需要兼容的本地 Orca。
+ccbox 在 Mac 上用 Docker 运行编程智能体。单独使用时可以控制项目挂载，接入 Orca 后可以把不同工作树的任务分给不同智能体。
 
-**当前为本地候选。** 许可证、署名和首次分发仍待 Owner 确认。交付只含源码与测试材料。仅评审候选末端，旧快照不用于安装。
+| 使用方式 | 能做什么 |
+| --- | --- |
+| **独立运行** | 在 Linux 容器中打开当前项目，保护 Git 配置，按需添加只读或可写目录。用 `--isolated` 单独保存客户端配置。 |
+| **接入 Orca** | 继续使用 Orca 原生任务和消息。宿主桥按职级、直属关系和工作树核验请求。主管可以派工、审核交付并释放员工。 |
+
+例如，让 Codex 在独立工作树修改代码，只读共享素材，另外只给一个结果目录写权限。Claude 主管通过 Orca 审核成果。操作示例见[目录委派](docs/team.md)和[主管命令](docs/team-controls.md)。
+
+默认构建安装 Claude Code 和 Codex CLI。Antigravity 和 Cursor 可选。无需逐仓添加 ccbox 配置文件。
+
+[MIT 许可证](LICENSE) · [第三方软件](THIRD_PARTY.md) · [安全说明](SECURITY.md)
 
 ## 离线起步
 
@@ -41,6 +50,8 @@ docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "cc
 ```
 
 核实并单独记录完整镜像 ID，确认标签为 `claude codex`，再做版本和帮助检查。
+
+请先使用空白测试项目。项目默认可写，Claude 新配置默认跳过逐项审批并关闭自动远控。使用真实文件前，请[检查挂载与审批设置](docs/operations.md#claude-approval-and-remote-control)。
 
 ```sh
 cd "${PROJECT:?choose an empty project}"

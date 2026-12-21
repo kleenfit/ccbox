@@ -1,6 +1,10 @@
 # Change history
 
-This is a reconstructed sequence for review. Each entry groups changes up to a distinct source boundary. The commit times record local reconstruction. The placeholder identity does not assert authorship. There are no public release dates or release tags. Historical snapshots omit build or test inputs and must not be run.
+## Initial source distribution
+
+The first 18 commits reconstruct successive development stages. The maintainer identity records who prepared this history. The timestamps reflect reconstruction, and some intermediate snapshots lack build or test inputs. Use the current `main` checkout for installation.
+
+## Development history
 
 | Order | Source stage | What changed |
 | --- | --- | --- |
@@ -20,11 +24,11 @@ This is a reconstructed sequence for review. Each entry groups changes up to a d
 
 “Deployed lineage” describes an earlier implementation in the source lineage. It supplies no release or safety claim for a reconstructed commit. Local names, deployment records and host dependencies have been removed. Where required, the same portable root policy is applied across historical snapshots.
 
-## Candidate-only work
+## Packaging and offline checks
 
 The first three review steps restrict build inputs, add offline checks and document setup. The installation update pins the base and frontend, makes both vendor installers independent opt-ins and reports the clients actually installed. The CLI comparison uses a reviewed version of stage 1. The two-writer regression reconstructs stage 12 modules from checked fixture bytes. Both work without a Git directory. See [validation](CONTRIBUTING.md) and [distribution status](THIRD_PARTY.md).
 
-## Session and handover candidate
+## Session controls and handover
 
 - Added per-employee launch choices, original request checks and opt-in Codex session changes with next-turn evidence. Updated continuation and recovery checks preserve original identities.
 - Ordinary notifications use native mail. Direct managers can request handover, distinguish an interrupt from stop, deny one pending prompt, or explicitly withdraw a dispatch. Outstanding stop evidence stays scoped to related work.

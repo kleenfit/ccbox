@@ -2,11 +2,18 @@
 
 [中文入门](README.zh-CN.md) · [Host operations](docs/operations.md) · [Teams](docs/team.md) · [Changes](CHANGELOG.md)
 
-Run Claude Code, Codex CLI, Antigravity or Cursor against a local project in a Linux container on a Mac. A small host launcher prepares the project and Git mounts. An optional bridge connects an interactive session to Orca for native work dispatch, review and recovery. A project needs no ccbox files to start.
+Run coding agents in Docker on macOS. Use ccbox on its own for one project or connect it to Orca to delegate work across a team.
 
-**Local review candidate.** The owner has not chosen a license or approved redistribution. No image, client, login material or service is included. Use only the reviewed tip. Older reconstructed commits are incomplete records of development.
+| How you work | What ccbox does |
+| --- | --- |
+| **Standalone** | Starts a Linux container in your project, protects Git configuration and lets you choose which extra directories the agent can read or write. Use `--isolated` for a separate client profile. |
+| **With Orca** | Keeps Orca's native tasks and messages. A host bridge checks each agent's role, reporting line and worktree before forwarding requests. Managers can delegate a checkout, review a delivery and release the worker. |
 
-**Check the trust boundary first.** A normal launch exposes a writable project. The image seeds permissive agent settings, including approval bypass and file-based logins. Some clients may trust a project automatically. An agent can change mounted files and send data over allowed network paths. Start with disposable data. Review [security guidance](SECURITY.md) before granting access to real files.
+**Example.** Give a Codex worker its own worktree, read-only access to shared assets and write access to a separate results directory. A Claude leader can review the work through Orca while the main project stays outside the worker's writable scope. See [directory delegation](docs/team.md) and [manager commands](docs/team-controls.md).
+
+The default build installs Claude Code and Codex CLI. Antigravity and Cursor are optional. You can try the offline checks without Docker, Orca or a login. No per-project ccbox files are required.
+
+[MIT license](LICENSE) · [Third-party software](THIRD_PARTY.md) · [Security](SECURITY.md)
 
 ## Try it offline
 
@@ -56,6 +63,8 @@ docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "cc
 ```
 
 Check the full image ID and the expected `claude codex` label. Save the ID separately. Then run the version and help checks.
+
+Use a disposable project first. The project is writable, new Claude profiles use `bypassPermissions`, and automatic Remote Control is off. [Check mounts and approval settings](docs/operations.md#claude-approval-and-remote-control) before using real files.
 
 ```sh
 cd "${PROJECT:?choose an empty project}"

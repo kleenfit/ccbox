@@ -129,6 +129,12 @@ By default the selected project is writable. Add `-r "$ASSETS"` for read-only in
 
 Interactive Codex starts with a separate background service policy enabled by default. `"$CCBOX" --isolated --agent codex --codex-isolation off` follows native settings once. `"$CCBOX" lead defaults codex-isolation on` selects the default for new or restored sessions. Check client support for `--no-daemon`. Existing processes do not change.
 
+## Claude approval and Remote Control
+
+For ordinary launches, ccbox copies [the initial Claude settings](../image/seed/settings.json) only when the selected profile has no settings file. The initial permission mode is `bypassPermissions`. To request prompts, set `permissions.defaultMode` to `default` in that profile, remove any explicit `--dangerously-skip-permissions` from your launch arguments (including Orca), and verify the mode in a fresh session. Check the project trust settings as well.
+
+Automatic Remote Control starts off in new profiles. Changing `remoteControlAtStartup` does not change the permission mode. The separate `ccbox serve` command explicitly starts a remote service with `--permission-mode bypassPermissions`. Avoid it when you require manual approval.
+
 ## Upgrade and rollback
 
 Keep reviewed immutable versions, the previous image by full ID, a verified rollback record and any live checkouts. Plan a pause in new launches. Allow writers to drain normally. Complete, review or explicitly hand off work under the original authority. Inspect original terminal, mount, process, container, mailbox and worktree evidence separately. A missing registry, changed instance or pending review blocks a switch. Never initialize an empty registry as a workaround.
