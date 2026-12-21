@@ -1,46 +1,48 @@
 # ccbox
 
-[中文入门](README.zh-CN.md) · [Host operations](docs/operations.md) · [Teams](docs/team.md) · [Changes](CHANGELOG.md)
+[中文入门](README.zh-CN.md) · [Try it offline](#try-it-offline) · [Connect to Orca](#connect-to-orca) · [Harbor Atlas example](#harbor-atlas-example) · [Host operations](docs/operations.md)
 
-Run coding agents in Docker on macOS. Use ccbox on its own for one project or connect it to Orca to delegate work across a team.
+Run a coding agent in a Docker container on your Mac. Start in a project directory and choose which other folders the agent can read or write. The default build installs Claude Code and Codex CLI. Antigravity and Cursor are optional.
 
-| How you work | What ccbox does |
-| --- | --- |
-| **Standalone** | Starts a Linux container in your project, protects Git configuration and lets you choose which extra directories the agent can read or write. Use `--isolated` for a separate client profile. |
-| **With Orca** | Keeps Orca's native tasks and messages. A host bridge checks each agent's role, reporting line and worktree before forwarding requests. Managers can delegate a checkout, review a delivery and release the worker. |
+- **Standalone.** Launch one client with `CCBOX_ORCA=0`. Use `--isolated` to give that client a separate profile for this project. You can start without Orca or per-project setup files.
+- **With local Orca.** Keep native tasks, messages and dispatches. A host bridge checks the agent's role, manager, worktree and assignment before forwarding a request.
 
-**Example.** Give a Codex worker its own worktree, read-only access to shared assets and write access to a separate results directory. A Claude leader can review the work through Orca while the main project stays outside the worker's writable scope. See [directory delegation](docs/team.md) and [manager commands](docs/team-controls.md).
+![The macOS launcher checks mounts and starts the agent in a Linux container. Optional Orca commands pass through a host bridge to native tasks and mail.](docs/diagrams/architecture.svg)
 
-The default build installs Claude Code and Codex CLI. Antigravity and Cursor are optional. You can try the offline checks without Docker, Orca or a login. No per-project ccbox files are required.
+**Before using real files**, check the [security boundaries](SECURITY.md). The project is writable. Profiles can retain credentials and permitted network traffic can carry project data. New Claude profiles skip individual approvals by default, even with automatic Remote Control off.
 
-[MIT license](LICENSE) · [Third-party software](THIRD_PARTY.md) · [Security](SECURITY.md)
+[MIT license](LICENSE) · [Third-party software](THIRD_PARTY.md) · [Change history](CHANGELOG.md)
 
 ## Try it offline
 
-In a fresh, personally owned copy, open a terminal at the directory containing `ccbox`. Keep it outside your projects. Use a real path with no symlink components, no group or public write access and no inherited credentials. Both a Git checkout and the extracted source work.
+Clone the default branch or extract the source, then open the directory containing `ccbox`. Use a clean, personally owned physical path outside other projects, without symlinks, shared writers or credentials. Run one block at a time and stop on errors. The offline steps need no account, Docker engine or Orca service.
+
+On a POSIX host with `/bin/bash` and Python 3.11+, run the portable checks.
 
 ```sh
 python3 -IB tools/maint.py portable
 ```
 
-On a Mac with the dependencies below, continue with the following commands. They require no client, login, Docker engine or Orca service. The installer only prints a plan. It refuses to overwrite an existing entry.
+On macOS with the [host prerequisites](#support-and-boundaries), check the launcher, preview the install and run the full offline suite. The preview prints `Plan only`. An existing entry, even a broken link, blocks installation.
 
 ```sh
-./ccbox --help
-python3 -IB tools/install.py --dry-run
+./ccbox --help &&
+python3 -IB tools/install.py --dry-run &&
 python3 -IB tools/maint.py check
 ```
 
-To preview a container, choose a separate, empty directory at a safe physical path. Set `PROJECT` to that absolute path. Avoid system temporary directories. No Docker command should execute.
+**Preview a standalone launch.** This creates an empty project under your home directory and prints a Docker command. It leaves the shell in the source directory with `PROJECT` set for the next step.
 
 ```sh
-SOURCE_DIR="$(pwd -P)"
-cd "${PROJECT:?choose an existing scratch directory}"
-CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review CCBOX_DRYRUN=1 "$SOURCE_DIR/ccbox" --isolated --agent codex -- --help
-cd "$SOURCE_DIR"
+SOURCE_DIR="$(pwd -P)" &&
+PROJECT="$(mktemp -d "$HOME/ccbox-demo.XXXXXXXX")" && (
+  cd "$PROJECT" &&
+  CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review CCBOX_DRYRUN=1 \
+    "$SOURCE_DIR/ccbox" --isolated --agent codex -- --help
+)
 ```
 
-Inspect the printed `docker run` arguments for a single client profile, the intended project and the absence of a host socket. A preview cannot prove the running container's mounts or network policy. Do not post raw previews.
+Look for the new directory, one Codex profile and `ccbox:local-review`. No host Docker or Orca socket should appear. Nothing starts. The preview shows intended mounts and limits. You still need to verify the running container separately. Keep raw output private.
 
 ## Support and boundaries
 
@@ -52,59 +54,68 @@ Inspect the printed `docker run` arguments for a single client profile, the inte
 | Optional teams | Local Orca with compatible CLI, terminal integration and native orchestration | Role and dispatch controls. No remote runtime or direct socket passthrough |
 | Other hosts | Linux can try the portable subset | Intel Mac, Windows, Linux host launching and alternate Docker backends are unverified |
 
-## First local build
+## Build and test locally
 
-Start in the source directory containing `ccbox`. On a fresh Docker engine, first follow [the prerequisite and name checks](docs/operations.md). Keep the launcher path and image selection in the same shell. Use a new, empty project outside this directory and set `PROJECT` to its physical path.
+Use a **fresh local Docker engine** and follow the [dependency and name checks](docs/operations.md#build-separately) first. A new image tag can still share the `ccbox-net` network and profile volumes. Stop if any resources are shared or already in use.
+
+From the source directory, keep the same terminal and `PROJECT` from the preview. The build downloads dependencies. Claude and Codex need no optional installer digests. [Adding Antigravity or Cursor](docs/operations.md#optional-clients) requires a separately verified digest for each installer.
 
 ```sh
 export CCBOX="$(pwd -P)/ccbox" CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review
-"$CCBOX" build
+"$CCBOX" build &&
 docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
 ```
 
-Check the full image ID and the expected `claude codex` label. Save the ID separately. Then run the version and help checks.
-
-Use a disposable project first. The project is writable, new Claude profiles use `bypassPermissions`, and automatic Remote Control is off. [Check mounts and approval settings](docs/operations.md#claude-approval-and-remote-control) before using real files.
+Check for `claude codex` and record the full image ID. Set `REVIEWED_IMAGE` in the same shell, as in `REVIEWED_IMAGE='sha256:…'`, replacing the ellipsis with all 64 verified hex digits. The next block compares the tag with your record and selects the image by ID. Stop if you see no preview or if the ID, project, mounts or limits differ from what you expect.
 
 ```sh
-cd "${PROJECT:?choose an empty project}"
-CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
-"$CCBOX" --isolated --agent codex -- --version
-"$CCBOX" --isolated --agent claude -- --version
-"$CCBOX" --isolated --agent codex -- --help
-"$CCBOX" --isolated --agent claude -- --help
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" &&
+TAG_ID="$(docker image inspect --format '{{.Id}}' ccbox:local-review)" &&
+test "$TAG_ID" = "$CCBOX_IMAGE" && (
+  cd "${PROJECT:?choose an empty project}" &&
+  CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
+)
 ```
 
-The default build includes Claude and Codex. It needs no vendor installer hash for either of them. Antigravity and Cursor are independent options. Each needs its own pre-reviewed installer digest. A missing optional client is reported before its profile is created. The build needs network access. These checks need no login or model request. They can create Docker resources and project trust records. Stop if the engine or profiles are shared.
-
-## Install and choose the image
-
-Run each step separately and stop at any failure. Start with the source path saved above and the same shell. Review the paths the installer prints. Skip installation if the link or another entry already exists.
+The next four commands start containers. They can create profile volumes and project trust records. Each should print a version or help and exit without signing in or sending a model request. Stop if prompted to log in.
 
 ```sh
-cd "${CCBOX%/ccbox}"
+(
+  cd "${PROJECT:?choose an empty project}" &&
+  "$CCBOX" --isolated --agent codex -- --version &&
+  "$CCBOX" --isolated --agent claude -- --version &&
+  "$CCBOX" --isolated --agent codex -- --help &&
+  "$CCBOX" --isolated --agent claude -- --help
+)
+```
+
+## Use ccbox standalone
+
+The launcher works by absolute path. For a new user link, check the source and target again. Skip installation if an entry already exists.
+
+```sh
+cd "${CCBOX%/ccbox}" &&
 python3 -IB tools/install.py --dry-run
 ```
 
-Only for a new entry, keep the reviewed source in place and create the user link once.
+Only after reviewing the plan, create `~/.local/bin/ccbox` once. Keep the source directory in place.
 
 ```sh
 python3 -IB tools/install.py --apply
 ```
 
-For **every fresh terminal**, set `PROJECT` to the physical working directory and `REVIEWED_IMAGE` to the full `sha256` ID you recorded after reviewing your build. This checks the review tag against that ID, selects the image directly and restores the bridge setting. Stop on a mismatch or if the preview lists a different image. The installer does not persist environment variables. No `ccbox:latest` tag is needed.
+In each new terminal, set `PROJECT` to the physical path of your chosen project and `REVIEWED_IMAGE` to the ID you recorded. If you skipped the link, use the full path to the source launcher on the first line. The installer leaves your shell settings unchanged.
 
 ```sh
-export CCBOX="$HOME/.local/bin/ccbox"
-export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" CCBOX_ORCA=1
-cd "${PROJECT:?set the same physical project path}" &&
-test "$(docker image inspect --format '{{.Id}}' ccbox:local-review)" = "$CCBOX_IMAGE" &&
+export CCBOX="$HOME/.local/bin/ccbox" CCBOX_ORCA=0
+cd "${PROJECT:?set the physical project path}" &&
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" &&
+TAG_ID="$(docker image inspect --format '{{.Id}}' ccbox:local-review)" &&
+test "$TAG_ID" = "$CCBOX_IMAGE" &&
 CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
 ```
 
-Orca may start with a different environment. Configure each native client separately with the same image ID, launcher and project profile. Use the [per-client instructions](docs/operations.md) and verify the child before real dispatch. `CCBOX_ORCA=1` enables integration only in a supported local Orca terminal.
-
-Sign in only when ready. Use **the same physical directory, agent and profile flag** for both commands. A linked checkout can have a different profile. For a shared per-client profile omit `--isolated` from both commands and from that launcher in Orca. Shared authentication and history then span projects. Optional clients need their own reviewed image and matching image check.
+Continue only after checking the preview. To sign in and launch, pick **one row** and run its commands separately, in the same physical directory. Use the same agent and profile flag both times. A linked worktree can have a separate profile. Omitting `--isolated` from both commands shares that client's login and history across projects. Match this choice in Orca too. Optional clients also need their own reviewed image and matching tag check.
 
 | Client | First login | Launch |
 | --- | --- | --- |
@@ -113,11 +124,33 @@ Sign in only when ready. Use **the same physical directory, agent and profile fl
 | Antigravity | `"$CCBOX" login --isolated --agent agy` | `"$CCBOX" --isolated --agent agy` |
 | Cursor | `"$CCBOX" login --isolated --agent cursor` | `"$CCBOX" --isolated --agent cursor` |
 
-New Claude profiles start with `remoteControlAtStartup: false`. Normal launches and native assignments do not request Remote Control. Existing settings take precedence, including an earlier opt-in. The user can still choose `/rc`, `/remote-control`, an explicit `"$CCBOX" serve --isolated --agent claude`, or automatic connection in their own profile. Check client and account support. Remote access can expose work and actions. The default approval mode remains `bypassPermissions`. Review trust, mounts and permissions separately before continuing.
+New Claude profiles start with `remoteControlAtStartup: false`. Normal launches and native assignments do not request Remote Control. Existing settings take precedence, including an earlier opt-in. The user can still choose `/rc`, `/remote-control`, an explicit `"$CCBOX" serve --isolated --agent claude`, or automatic connection in their own profile. Check client and account support. Remote access can expose work and actions. The default approval mode remains `bypassPermissions`. Review [trust, mounts and approval settings](docs/operations.md#claude-approval-and-remote-control) before continuing.
 
-## Assign and adjust
+## Connect to Orca
 
-Inside a managed session, check `orca team me` and the employee's SID. Only a direct manager can apply a change to a verified Codex session started with `--model-control session`. Choose a listed model and a compatible level. Use a unique request key.
+1. **On the Mac**, check that the local Orca integration supports interactive terminals and native orchestration. Verify `command -v orca` and `command -v docker` in that environment. Use the [per-client launcher](docs/operations.md#select-the-same-image-in-orca) with `CCBOX_ORCA=1` and the same reviewed image. Set arguments such as `--agent claude --` and `--agent codex --` separately. Desktop launches may ignore terminal exports.
+2. **In a new connected container**, run the two read-only queries below. Check the client, profile and image for each level before dispatch. A missing CLI, a plain terminal or `--strict` leaves the bridge unavailable.
+
+   ```sh
+   orca team me &&
+   orca team guide
+   ```
+
+3. **On the host**, the owner uses `"$CCBOX" lead` to inspect sessions and appoint a manager. Check `orca team me` again inside the container. A coordinator handle grants no role. A manual Worker without a manager can work independently.
+
+## Harbor Atlas example
+
+In this fictional project, a team adds a legend to a harbor map. Each role works in a separate Git worktree. The arrows show who assigns the work. A tree's sidebar parent and its Git base are independent of that relationship.
+
+![Director on main assigns a Leader on review, who sends a Worker to legend. Icons are read-only and the report directory is writable. Review and release the Worker first, then the Leader. Keep the files and trees.](docs/diagrams/harbor-atlas.svg)
+
+1. On `main`, the Codex Director dispatches Claude to `review` with `--keep-open`, read access to `assets/` and write access to `runs/`. Once this direct report is eligible, the Director appoints it as Leader. The Leader keeps the upstream assignment and opens a separate Run.
+2. The Leader [opens a review](docs/team.md#review-and-release) and sends a Codex Worker to idle `legend` with `--keep-open`. The Worker edits that tree, reads icons with `-r "$ASSETS"` and writes `runs/report.md` with `-w "$MAIN/runs"`. The Leader can only delegate its own access. Use a [verified tree ID or selector](docs/team.md#independent-trees-and-precise-dispatch) and set `ASSETS` and `MAIN` to the absolute paths of the existing assets directory and main checkout.
+3. The Leader checks the diff and report, approves the verified delivery and releases the Worker. The Director checks the Leader's separate delivery and releases the Leader. Verify each release against its dispatch. The files and trees remain available for another session.
+
+## Adjust a managed session
+
+Use `orca team me` and `orca team list` to confirm the reporting line and the employee's SID. Only a direct manager can apply a change to a verified Codex session started with `--model-control session`. Choose a listed model and a compatible level. Use a unique request key.
 
 ```sh
 orca team model list codex
@@ -128,4 +161,6 @@ orca team model check "$SID" --request tune-01
 
 A queued change waits for a safe boundary. Check the next answered turn. A canceled or aborted turn supplies no success evidence. Other clients can start with a model choice and require an explicit handover for a change. A replacement is a new session. See [support and examples](docs/team-controls.md), [team permissions](docs/team.md) and [native review](docs/native-review.md).
 
-For upgrades, rollback and removing only the verified link, follow [host operations](docs/operations.md). Avoid broad cleanup with shared resources. The host help and container guide are primarily in Chinese. Review [contributing](CONTRIBUTING.md) and [third-party software](THIRD_PARTY.md) before distributing anything.
+## Further reading
+
+Use `-r` for read-only input, `-w` for a writable output directory and `--` before client flags. Only Claude supports `--strict` and `serve`. For upgrades, rollback and removing only the verified link, follow [host operations](docs/operations.md). Avoid broad cleanup with shared resources. The host help and container guide are primarily in Chinese. Review [contributing](CONTRIBUTING.md) and [third-party software](THIRD_PARTY.md) before distributing anything.

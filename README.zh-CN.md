@@ -1,99 +1,121 @@
 # ccbox 中文入门
 
-[English](README.md) · [宿主操作](docs/operations.md) · [团队与工作树](docs/team.md) · [变更历史](CHANGELOG.md)
+[English](README.md) · [离线起步](#离线起步) · [接入 Orca](#接入-orca) · [海港图鉴示例](#海港图鉴示例) · [宿主操作](docs/operations.md)
 
-ccbox 在 Mac 上用 Docker 运行编程智能体。单独使用时可以控制项目挂载，接入 Orca 后可以把不同工作树的任务分给不同智能体。
+ccbox 在 Mac 上用 Docker 运行编程智能体。从项目目录启动，按需指定智能体还可以读写哪些目录。默认镜像包含 Claude Code 和 Codex CLI，可选装 Antigravity 和 Cursor。
 
-| 使用方式 | 能做什么 |
-| --- | --- |
-| **独立运行** | 在 Linux 容器中打开当前项目，保护 Git 配置，按需添加只读或可写目录。用 `--isolated` 单独保存客户端配置。 |
-| **接入 Orca** | 继续使用 Orca 原生任务和消息。宿主桥按职级、直属关系和工作树核验请求。主管可以派工、审核交付并释放员工。 |
+- **独立运行**时用 `CCBOX_ORCA=0` 启动一个客户端。加上 `--isolated` 可为它单独保存当前项目的配置。无需 Orca，也无需在每个仓库添加配置文件。
+- **接入本地 Orca** 后，仍使用原生任务、消息和派发。宿主桥转发请求前会核对职级、直属关系、工作树和本次派发。
 
-例如，让 Codex 在独立工作树修改代码，只读共享素材，另外只给一个结果目录写权限。Claude 主管通过 Orca 审核成果。操作示例见[目录委派](docs/team.md)和[主管命令](docs/team-controls.md)。
+![macOS 上的 ccbox 核对挂载并启动 Linux 容器中的客户端。按需接入 Orca 后，容器内的命令经宿主桥访问原生任务和消息。](docs/diagrams/architecture.zh-CN.svg)
 
-默认构建安装 Claude Code 和 Codex CLI。Antigravity 和 Cursor 可选。无需逐仓添加 ccbox 配置文件。
+**接触真实文件前**请先看[安全边界](SECURITY.md)。当前项目默认可写，配置卷可能保留凭据，允许的网络通信仍可传出项目数据。Claude 新配置默认关闭自动远控，同时默认跳过逐项审批。
 
-[MIT 许可证](LICENSE) · [第三方软件](THIRD_PARTY.md) · [安全说明](SECURITY.md)
+[MIT 许可证](LICENSE) · [第三方软件](THIRD_PARTY.md) · [变更历史](CHANGELOG.md)
 
 ## 离线起步
 
-将源码放在本人独占、可写且无软链接的专用目录，与业务仓库分开。不要放在系统临时目录或共享可写位置。使用普通账号，打开包含 `ccbox` 的目录。
+克隆默认分支或解压源码，进入包含 `ccbox` 的目录。选择本人独占的物理路径，与其他项目分开，避开软链接、共享可写目录和已有凭据。按代码块分步执行，失败即停。离线步骤无需账号、Docker 引擎或 Orca 服务。
+
+有 `/bin/bash` 和 Python 3.11+ 的 POSIX 系统可先执行以下检查。
 
 ```sh
 python3 -IB tools/maint.py portable
-./ccbox --help
-python3 -IB tools/install.py --dry-run
+```
+
+符合[宿主要求](#支持范围)的 Mac 可继续查看帮助、预演安装并跑完整离线测试。预演应打印 `Plan only`。如果已有安装入口，即使是断链，安装器也会停止。
+
+```sh
+./ccbox --help &&
+python3 -IB tools/install.py --dry-run &&
 python3 -IB tools/maint.py check
 ```
 
-第一条仅需 POSIX、Bash 和 Python 3.11+。其余按 macOS 设计，需系统 Bash、Command Line Tools 中的 Git 和系统 Python 3.9+、维护用 Python 3.11+、sandbox-exec、lsof 和 mount。完整检查使用本地合成数据，包含回环监听测试。无需登录、安装客户端、启动 Docker 或接入 Orca。已有入口含断链时安装器会停止。
-
-可在独立空目录预演。先将 `PROJECT` 设为该目录的物理绝对路径。
+**预演一次独立启动。** 以下命令在个人主目录下新建空项目并打印 Docker 命令。执行完仍在源码目录，`PROJECT` 留给下一步使用。
 
 ```sh
-SOURCE_DIR="$(pwd -P)"
-cd "${PROJECT:?请先指定独立空目录}"
-CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review CCBOX_DRYRUN=1 "$SOURCE_DIR/ccbox" --isolated --agent codex -- --help
-cd "$SOURCE_DIR"
+SOURCE_DIR="$(pwd -P)" &&
+PROJECT="$(mktemp -d "$HOME/ccbox-demo.XXXXXXXX")" && (
+  cd "$PROJECT" &&
+  CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review CCBOX_DRYRUN=1 \
+    "$SOURCE_DIR/ccbox" --isolated --agent codex -- --help
+)
 ```
 
-核对计划中的目录、只读标记、单一客户端配置卷和网络策略。真实运行默认可写当前项目，客户端可能自动信任项目、跳过逐次审批并把登录信息保存在卷内。允许的网络仍可传出内容。仅用无敏感信息的样例开始。详见[安全边界](SECURITY.md)。
+预演中应包含新目录、一个 Codex 配置卷和 `ccbox:local-review`，不应出现宿主 Docker 或 Orca 控制套接字。此时不会启动容器。预演只展示计划，实际挂载和网络限制仍需另行核实。不要公开原始输出。
+
+## 支持范围
+
+| 用途 | 平台与依赖 | 验证范围 |
+| --- | --- | --- |
+| 可移植检查 | POSIX、`/bin/bash`、Python 3.11+ | 语法和六组合成数据测试 |
+| 宿主启动、安装与完整检查 | macOS、Bash 3.2+、Command Line Tools 中的 `/usr/bin/git` 和 `/usr/bin/python3` 3.9+、维护用 Python 3.11+、sandbox-exec、lsof、mount | 本机账号、Git 工作树、模拟客户端与桥、本地回环测试 |
+| 真实客户端 | Apple 芯片 Mac、Docker Desktop 的 Linux 容器、BuildKit、可挂载的项目目录 | 真实使用还需相应厂商账号 |
+| 可选团队功能 | 兼容的本地 Orca CLI、交互终端和原生编排 | 仅本地接入，不透传控制套接字 |
+| 其他环境 | Linux 可跑可移植检查 | 尚未验证 Intel Mac、Windows、Linux 宿主启动和其他 Docker 后端 |
 
 ## 首次构建与免登录检查
 
-仅在全新的本地 Docker 环境中操作。先按[宿主操作](docs/operations.md)核对依赖、构建清单和资源重名。默认桥为 `ccbox-net`，改镜像名仍可能共用网络和配置。已有业务时请另用隔离环境。从含 `ccbox` 的源码目录开始，保持以下变量在同一终端生效，将 `PROJECT` 设为源码之外的独立空目录。
+仅使用**全新的本地 Docker 环境**。先按[宿主操作](docs/operations.md#build-separately)核对依赖和资源重名。换镜像名仍可能共用 `ccbox-net` 和配置卷。已有业务或共享资源时请停止，另备隔离环境。
+
+留在源码目录，沿用上面的终端和 `PROJECT`。构建需要联网。默认的 Claude 和 Codex 无需可选安装器摘要。[添加 Antigravity 或 Cursor](docs/operations.md#optional-clients) 时，分别使用 `AGY_INSTALLER_SHA256` 或 `CURSOR_INSTALLER_SHA256` 提供独立核验的摘要。不能直接信任首次下载所得的哈希。
 
 ```sh
 export CCBOX="$(pwd -P)/ccbox" CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review
-"$CCBOX" build
+"$CCBOX" build &&
 docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
 ```
 
-核实并单独记录完整镜像 ID，确认标签为 `claude codex`，再做版本和帮助检查。
-
-请先使用空白测试项目。项目默认可写，Claude 新配置默认跳过逐项审批并关闭自动远控。使用真实文件前，请[检查挂载与审批设置](docs/operations.md#claude-approval-and-remote-control)。
+检查标签为 `claude codex`，另行记下完整镜像 ID。在同一终端用 `REVIEWED_IMAGE='sha256:…'` 赋值，把省略号换成已核实的全部 64 位十六进制数字。下面先比对标签再按 ID 预演。没有预演输出，或镜像、目录、挂载和资源限制不符合预期时，请停止。
 
 ```sh
-cd "${PROJECT:?choose an empty project}"
-CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
-"$CCBOX" --isolated --agent codex -- --version
-"$CCBOX" --isolated --agent claude -- --version
-"$CCBOX" --isolated --agent codex -- --help
-"$CCBOX" --isolated --agent claude -- --help
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" &&
+TAG_ID="$(docker image inspect --format '{{.Id}}' ccbox:local-review)" &&
+test "$TAG_ID" = "$CCBOX_IMAGE" && (
+  cd "${PROJECT:?choose an empty project}" &&
+  CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
+)
 ```
 
-默认安装 Claude Code 和 Codex CLI，预期标签为 `claude codex`，无需另外两个安装器的摘要。构建需联网，首次下载量较大。按 Docker 可用资源设置 `CCBOX_CPUS` 和 `CCBOX_MEMORY`。版本和帮助检查无需登录或发送任务，会生成专属配置卷和信任设置。可再运行 `"$CCBOX" shell --isolated --agent codex`，用 `id -u` 确认用户为 1000，用 `pwd` 核实项目，输入 `exit` 退出。
-
-Antigravity 与 Cursor 可分别添加，也可同时添加。在新镜像名下使用 `build --`，按需传入 `--build-arg AGY_INSTALLER_SHA256=已审核值` 或 `--build-arg CURSOR_INSTALLER_SHA256=已审核值`。值必须是 64 位小写十六进制。请独立核对厂商来源、签名、重定向、脚本及下游载荷。不能把首次下载计算的值当作信任依据。缺少可信材料就省略相应参数。摘要错误会在执行脚本前中止，版本不符也会使构建失败。命令示例见[可选客户端说明](docs/operations.md)。
-
-## 从预演到使用
-
-上面构建后已进入临时项目。保留同一终端，用原先的 `CCBOX` 回到源码目录。分步执行，任何一步失败都先停止。核实安装器打印的源和目标，已有入口含断链都不要覆盖。
+接下来四次调用会启动容器，可能创建配置卷和项目信任记录。每次应打印版本或帮助后退出，无需登录或发送模型请求。若要求登录，请停止。若资源不足，按 Docker 可用量设置 `CCBOX_CPUS` 和 `CCBOX_MEMORY`。
 
 ```sh
-cd "${CCBOX%/ccbox}"
+(
+  cd "${PROJECT:?choose an empty project}" &&
+  "$CCBOX" --isolated --agent codex -- --version &&
+  "$CCBOX" --isolated --agent claude -- --version &&
+  "$CCBOX" --isolated --agent codex -- --help &&
+  "$CCBOX" --isolated --agent claude -- --help
+)
+```
+
+## 独立运行
+
+可以直接用源码中启动器的绝对路径。若希望创建用户入口，先复核源路径和目标路径。已有入口时跳过安装。
+
+```sh
+cd "${CCBOX%/ccbox}" &&
 python3 -IB tools/install.py --dry-run
 ```
 
-仅在首次安装时创建 `~/.local/bin/ccbox`，此后保留原源码路径。
+仅在核实计划后创建一次 `~/.local/bin/ccbox`，此后保留源码目录。
 
 ```sh
 python3 -IB tools/install.py --apply
 ```
 
-每开一个新终端，先把 `PROJECT` 设为这次工作目录的物理绝对路径，把 `REVIEWED_IMAGE` 设为刚核实并记录的完整镜像 ID，包含 `sha256` 前缀。以下命令核对构建标签，直接选用该 ID 并恢复桥设置。预演结果不符请停止。安装器不改 shell 配置，也不需要 `ccbox:latest`。
+每开一个终端，先将 `PROJECT` 设为这次工作目录的物理绝对路径，`REVIEWED_IMAGE` 设为已记录的完整镜像 ID。未建链接时，将首行启动器改为源码中 `ccbox` 的绝对路径。安装器不会修改 shell 配置。
 
 ```sh
-export CCBOX="$HOME/.local/bin/ccbox"
-export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" CCBOX_ORCA=1
-cd "${PROJECT:?set the same physical project path}" &&
-test "$(docker image inspect --format '{{.Id}}' ccbox:local-review)" = "$CCBOX_IMAGE" &&
+export CCBOX="$HOME/.local/bin/ccbox" CCBOX_ORCA=0
+cd "${PROJECT:?set the physical project path}" &&
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" &&
+TAG_ID="$(docker image inspect --format '{{.Id}}' ccbox:local-review)" &&
+test "$TAG_ID" = "$CCBOX_IMAGE" &&
 CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
 ```
 
-Orca 可能不继承终端变量。按[宿主操作](docs/operations.md)给每个客户端分别指定同一个镜像 ID、启动器和项目配置方式。主会话和下级都要复核。仅在受支持的本地 Orca 终端内才接桥。
-
-确认需要登录后，同一行两条命令在**同一个物理目录**执行，客户端和 `--isolated` 保持一致。不同树可能对应不同卷。希望同一客户端跨项目共享登录和历史时，登录、启动和 Orca 的对应配置都省略 `--isolated`。可选客户端还要选用含有相应客户端的已审核镜像。
+确认预演无误后，按需选择**一行**，在同一物理目录分别登录和启动，保持客户端和 `--isolated` 一致。不同工作树可能对应不同配置卷。希望同一客户端跨项目共享登录和历史时，两次都省略 `--isolated`，Orca 中对应的启动脚本也要一致。可选客户端要核对对应镜像和标签。
 
 | 客户端 | 首次登录 | 启动 |
 | --- | --- | --- |
@@ -102,11 +124,33 @@ Orca 可能不继承终端变量。按[宿主操作](docs/operations.md)给每�
 | Antigravity | `"$CCBOX" login --isolated --agent agy` | `"$CCBOX" --isolated --agent agy` |
 | Cursor | `"$CCBOX" login --isolated --agent cursor` | `"$CCBOX" --isolated --agent cursor` |
 
-Claude 新配置采用 `remoteControlAtStartup: false`。普通启动和原生派工不主动开启远控。旧配置原样保留，包含此前主动开启自动连接的设置。按客户端及账号能力可手动使用 `/rc`、`/remote-control`、明确执行 `"$CCBOX" serve --isolated --agent claude`，也可自行开启自动连接。远控允许从别处操作项目。默认审批模式仍为 `bypassPermissions`。请分别核实目录信任、挂载、审批范围与远控风险。
+Claude 新配置采用 `remoteControlAtStartup: false`。普通启动和原生派工不主动开启远控。旧配置原样保留，包含此前主动开启自动连接的设置。按客户端及账号能力可手动使用 `/rc`、`/remote-control`、明确执行 `"$CCBOX" serve --isolated --agent claude`，也可自行开启自动连接。远控允许从别处操作项目。默认审批模式仍为 `bypassPermissions`。请分别核实[目录信任、挂载、审批范围与远控风险](docs/operations.md#claude-approval-and-remote-control)。
 
-## 派工与调节
+## 接入 Orca
 
-容器内先用 `orca team me` 和 `orca team list` 核对职级、直属关系和员工 SID。只有启动时明确选择了 `--model-control session` 并通过宿主核验的 Codex 会话支持原地调整。按目录选择可用型号和档位，每次请求用新编号。
+1. **在 Mac 上**确认本地 Orca 支持交互终端和原生编排。核实实际环境里的 `command -v orca` 和 `command -v docker`。按[逐客户端配置](docs/operations.md#select-the-same-image-in-orca)给启动脚本设置 `CCBOX_ORCA=1` 和同一镜像 ID，分别配置 `--agent claude --`、`--agent codex --` 等参数。桌面应用可能不继承终端变量。
+2. **在新接桥的容器内**运行下面两条只读命令。派工前逐级核实实际客户端、配置卷和镜像。缺少 Orca CLI、在普通终端启动或使用 `--strict` 时均无法接桥。
+
+   ```sh
+   orca team me &&
+   orca team guide
+   ```
+
+3. **在宿主机**由 Owner 用 `"$CCBOX" lead` 查看会话并任命主管。任命后在容器内再次执行 `orca team me`。原生 Coordinator 身份不授予职级。手动启动且无主管的 Worker 可以独立工作。
+
+## 海港图鉴示例
+
+虚构项目“海港图鉴”要增加地图图例。三人各用一棵 Git 工作树。图中箭头表示派工关系，侧栏父节点、分支基点与汇报关系可以分别指定。
+
+![Director 在 main 派工给 review 树的 Leader，后者向 legend 树派发 Worker。图标只读，报告可写。先验收并释放 Worker，再验收并释放 Leader，保留树和文件。](docs/diagrams/harbor-atlas.zh-CN.svg)
+
+1. Codex Director 从 `main` 用 `--keep-open` 向 `review` 派发 Claude，授予 `assets/` 只读和 `runs/` 读写权限。确认直属员工已就绪且符合条件后，Director 将其任命为 Leader。Leader 保留上行派发，另开自己的 Run。
+2. Leader [开启审核](docs/team.md#review-and-release)，用 `--keep-open` 把 Codex Worker 派到空闲的 `legend` 树。Worker 在本树修改代码，通过 `-r "$ASSETS"` 只读 `assets/` 里的图标，通过 `-w "$MAIN/runs"` 向主仓的 `runs/report.md` 写入报告。主管只可委派实际拥有的权限，使用[核验过的完整 ID 或 selector](docs/team.md#independent-trees-and-precise-dispatch)，将 `ASSETS` 与 `MAIN` 分别设为已有素材目录和主仓的绝对路径。
+3. Leader 检查代码差异和报告，审核通过后释放 Worker。Director 另行验收 Leader 的交付并释放 Leader。逐次按派发号核实回执，保留工作树和文件，供后续会话使用。
+
+## 调整在职员工的模型
+
+容器内先用 `orca team me` 和 `orca team list` 核对职级、直属关系和员工 SID。只有启动时明确选择了 `--model-control session` 并通过宿主核验的 Codex 会话支持原地调整。直属主管按模型清单选择兼容的型号和推理强度，每次请求用新编号。
 
 ```sh
 orca team model list codex
@@ -116,5 +160,7 @@ orca team model check "$SID" --request tune-01
 ```
 
 排队请求等待可核实的安全边界。下一轮有完整回答后再复核。中断不算回答。其他客户端可在启动时选型，换人须明确交接并按新会话处理。参见[能力和示例](docs/team-controls.md)、[团队操作](docs/team.md)和[原生权限核对](docs/native-review.md)。
+
+## 延伸阅读
 
 `-r` 追加只读目录，`-w` 追加读写目录。传给客户端的参数放在 `--` 后面。`--strict` 和 `serve` 仅适用于 Claude。升级、回退与卸载先按[宿主操作](docs/operations.md)核对依赖，通常只需撤下本人建立并已核实的链接。不要用全局清扫处理共享资源。另见[贡献与离线验证](CONTRIBUTING.md)和[第三方声明](THIRD_PARTY.md)。

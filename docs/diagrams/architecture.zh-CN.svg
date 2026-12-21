@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="412" viewBox="0 0 1000 412" role="img" aria-labelledby="title desc">
+  <title id="title">ccbox 的宿主与容器</title>
+  <desc id="desc">宿主启动器检查挂载并启动容器里的客户端。接入本地 Orca 后，容器内的 orca 命令经宿主桥核验再访问原生任务和消息。</desc>
+  <rect x="0" y="0" width="1000" height="412" rx="0" fill="#f1f5fa"/>
+  <rect x="604" y="0" width="396" height="412" rx="0" fill="#e4f4f0"/>
+  <path d="M604 0V412" stroke="#93b4bd" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 8"/>
+  <g transform="translate(30 22)">
+  <rect x="1" y="1" width="33" height="23" rx="3" fill="none" stroke="#142d47" stroke-width="2.8"/>
+  <path d="M18 25v6m-8 1h15M8 9l4 3-4 3m8 0h6" stroke="#142d47" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="80" y="49" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="29" font-weight="700" text-anchor="start" fill="#142d47">macOS 宿主机</text>
+  <g transform="translate(656 20)">
+  <path d="M17 0 33 9 33 26 17 35 1 26 1 9ZM1 9l16 9 16-9m-16 9v17M9 4l16 9v5" stroke="#006753" stroke-width="2.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="706" y="49" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="29" font-weight="700" text-anchor="start" fill="#006753">Linux 容器</text>
+  <text x="30" y="98" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#1854ad" letter-spacing="1">启动客户端</text>
+  <path d="M159 91H570" stroke="#c3d2df" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="30" y="257" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#006753" letter-spacing="1">按需接入 ORCA</text>
+  <path d="M213 250H570" stroke="#c3d2df" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="29" y="116" width="229" height="102" rx="13" fill="#ffffff" stroke="#cbd9e3" stroke-width="2"/>
+  <text x="143.5" y="158" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700" text-anchor="middle" fill="#1a324c">宿主终端</text>
+  <text x="143.5" y="192" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#394f66">进入项目目录</text>
+  <rect x="337" y="116" width="232" height="102" rx="13" fill="#142d47" stroke="#142d47" stroke-width="2"/>
+  <text x="453" y="158" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700" text-anchor="middle" fill="#ffffff">ccbox</text>
+  <text x="453" y="192" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#d7e9ff">核对挂载范围</text>
+  <rect x="655" y="116" width="316" height="102" rx="13" fill="#ffffff" stroke="#9ccac1" stroke-width="2"/>
+  <text x="813" y="158" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700" text-anchor="middle" fill="#1a324c">编程客户端</text>
+  <text x="813" y="192" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#394f66">项目与客户端配置</text>
+  <path d="M273 167H317m-9 -8 9 8-9 8" stroke="#1854ad" stroke-width="3.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M588 167H636m-9 -8 9 8-9 8" stroke="#1854ad" stroke-width="3.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="29" y="275" width="229" height="102" rx="13" fill="#ffffff" stroke="#cbd9e3" stroke-width="2"/>
+  <text x="143.5" y="317" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700" text-anchor="middle" fill="#1a324c">本地 Orca</text>
+  <text x="143.5" y="351" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#394f66">原生任务与消息</text>
+  <rect x="337" y="275" width="232" height="102" rx="13" fill="#ffffff" stroke="#cbd9e3" stroke-width="2"/>
+  <text x="453" y="317" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700" text-anchor="middle" fill="#1a324c">宿主桥</text>
+  <text x="453" y="351" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#394f66">核验身份与权限</text>
+  <rect x="655" y="275" width="316" height="102" rx="13" fill="#ffffff" stroke="#9ccac1" stroke-width="2"/>
+  <text x="813" y="317" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700" text-anchor="middle" fill="#1a324c">容器内 orca 命令</text>
+  <text x="813" y="351" font-family="Arial, Helvetica, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="400" text-anchor="middle" fill="#394f66">不挂载宿主控制套接字</text>
+  <path d="M273 326H317m-9 -8 9 8-9 8M282 318l-9 8 9 8" stroke="#006753" stroke-width="3.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M588 326H636m-9 -8 9 8-9 8M597 318l-9 8 9 8" stroke="#006753" stroke-width="3.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M813 229v34m-7-8 7 8 7-8" stroke="#006753" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

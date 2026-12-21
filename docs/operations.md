@@ -26,7 +26,7 @@ docker volume ls --filter 'name=^ccbox-'
 Stop on any error or name collision. Inspect `Dockerfile` and `.dockerignore`. The context allowlist has 15 image files in addition to the Dockerfile and ignore rules. Do not add credentials, unreviewed files or archives to the context. The recipe pins both the Dockerfile frontend and the Node 24 base by multi-platform digest. Confirm each reference against the official Docker Hub index and the intended Linux platform manifest. Check npm package versions, registry signatures and integrity metadata, including native packages. The Debian and Python indexes and transitive dependencies still move. Do not treat these instructions as a reproducible lockfile.
 
 ```sh
-"$CCBOX" build
+"$CCBOX" build &&
 docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
 ```
 
@@ -54,23 +54,37 @@ Set `CCBOX_IMAGE` to the chosen tag before inspecting it or starting a client. E
 
 Choose an existing empty, disposable directory at a physical path outside this checkout and set `PROJECT` to that path. Check each printed mount, profile and resource limit before continuing. Use a different project for future real work. Version and help invocations can create credentials directories, client trust records and empty profile volumes even without signing in. Normal launches can reach allowed public services.
 
+Set `REVIEWED_IMAGE` to the full ID you recorded with the `sha256:` prefix. The tag below belongs to the default build. Change it for a different reviewed variant. Stop if the preview is missing or the arguments differ from your plan.
+
 ```sh
-cd "${PROJECT:?choose an empty project}"
-CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
-"$CCBOX" --isolated --agent codex -- --version
-"$CCBOX" --isolated --agent claude -- --version
-"$CCBOX" --isolated --agent codex -- --help
-"$CCBOX" --isolated --agent claude -- --help
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" &&
+TAG_ID="$(docker image inspect --format '{{.Id}}' ccbox:local-review)" &&
+test "$TAG_ID" = "$CCBOX_IMAGE" && (
+  cd "${PROJECT:?choose an empty project}" &&
+  CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
+)
 ```
 
-Check the two versions, help output and clean exit. For a shell check, run `"$CCBOX" shell --isolated --agent codex`, verify `id -u` prints `1000` and `pwd` matches the chosen project, then type `exit`. Check that the trial containers have exited. Keep or retire only profiles whose identity and ownership you have confirmed. If a client asks to authenticate during these checks, stop. A successful version check gives no account or model result.
+After inspecting the preview, check both clients. The subshell returns you to the source directory.
+
+```sh
+(
+  cd "${PROJECT:?choose an empty project}" &&
+  "$CCBOX" --isolated --agent codex -- --version &&
+  "$CCBOX" --isolated --agent claude -- --version &&
+  "$CCBOX" --isolated --agent codex -- --help &&
+  "$CCBOX" --isolated --agent claude -- --help
+)
+```
+
+Check the two versions, help output and clean exit. For a shell check, first enter the same project with `cd "$PROJECT"`. Then run `"$CCBOX" shell --isolated --agent codex`, verify `id -u` prints `1000` and `pwd` matches the chosen project, then type `exit`. Check that the trial containers have exited. Keep or retire only profiles whose identity and ownership you have confirmed. If a client asks to authenticate during these checks, stop. A successful version check gives no account or model result.
 
 ## Install from the reviewed source
 
 Run each step separately and stop at any failure. Start with the source path saved above and the same shell. Review the paths the installer prints. Skip installation if the link or another entry already exists.
 
 ```sh
-cd "${CCBOX%/ccbox}"
+cd "${CCBOX%/ccbox}" &&
 python3 -IB tools/install.py --dry-run
 ```
 
@@ -80,17 +94,18 @@ Create a new account entry only once, after reviewing the plan.
 python3 -IB tools/install.py --apply
 ```
 
-For **every fresh terminal**, set `PROJECT` to the physical working directory and `REVIEWED_IMAGE` to the full `sha256` ID you recorded after reviewing your build. This checks the review tag against that ID, selects the image directly and restores the bridge setting. Stop on a mismatch or if the preview lists a different image. The installer does not persist environment variables. No `ccbox:latest` tag is needed.
+For a **fresh standalone terminal**, set `PROJECT` to the physical project path and `REVIEWED_IMAGE` to the reviewed full image ID. The installer does not persist environment variables. The following checks the tag and previews a standalone launch by ID, without `ccbox:latest`. If you skipped installation, use your source launcher’s absolute path instead of the user link.
 
 ```sh
-export CCBOX="$HOME/.local/bin/ccbox"
-export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" CCBOX_ORCA=1
-cd "${PROJECT:?set the same physical project path}" &&
-test "$(docker image inspect --format '{{.Id}}' ccbox:local-review)" = "$CCBOX_IMAGE" &&
+export CCBOX="$HOME/.local/bin/ccbox" CCBOX_ORCA=0
+cd "${PROJECT:?set the physical project path}" &&
+export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" &&
+TAG_ID="$(docker image inspect --format '{{.Id}}' ccbox:local-review)" &&
+test "$TAG_ID" = "$CCBOX_IMAGE" &&
 CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
 ```
 
-For another reviewed variant, substitute the corresponding local tag in the comparison and set its full ID. If a check fails, stop before login. Use absolute paths for the launcher and your project. Inspect `"$CCBOX" --help` to check the selected installation.
+For another reviewed variant, substitute the corresponding local tag in the comparison and set its full ID. If a check fails or no preview appears, stop before login. Use absolute paths for the launcher and your project. Inspect `"$CCBOX" --help` to check the selected installation.
 
 ### Select the same image in Orca
 
@@ -104,7 +119,7 @@ test "$(docker image inspect --format '{{.Id}}' ccbox:local-review)" = "$CCBOX_I
 exec "$HOME/.local/bin/ccbox" --isolated "$@"
 ```
 
-Set the client arguments separately, for example `--agent codex --` or `--agent claude --`. Do not add remote control, prompts, approval overrides or model defaults for this test. Verify the command in an isolated project with a preview, and check actual nested profile selection, image IDs and role with `orca team me` before granting access. This profile recipe is for local environments that allow an executable plus arguments. Other integrations need independent validation. Avoid creating an alias named after a host tool. The wrapper selects the bridge without changing settings on existing sessions. A plain terminal has no Orca identity. Strict mode disables the bridge.
+Keep `--isolated` consistent with the login for that project. Set the client arguments separately, for example `--agent codex --` or `--agent claude --`. Do not add remote control, prompts, approval overrides or model defaults for this test. Verify the command in an isolated project with a preview, and check actual nested profile selection, image IDs and role with `orca team me` before granting access. This profile recipe is for local environments that allow an executable plus arguments. Other integrations need independent validation. Avoid creating an alias named after a host tool. The wrapper selects the bridge without changing settings on existing sessions. A plain terminal has no Orca identity. Strict mode disables the bridge.
 
 先用 `command -v orca` 和 `command -v docker` 核实实际启动环境。缺少 Orca CLI 时，普通会话可启动，桥不会接入。Orca 桌面端可能不读终端变量。把上面的脚本放到业务目录之外的个人受保护位置，权限设为 0700。把占位符换成已核实的 64 位小写十六进制值，保留前缀。每个客户端分别选该脚本和对应参数。先在隔离环境核对父级和每个派工的实际镜像与卷。已有会话不会改变。没有核实子进程配置前不要派活。
 
