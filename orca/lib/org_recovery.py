@@ -22,6 +22,9 @@ CLIENT = {"codex": "codex", "claude": "claude", "antigravity": "agy", "cursor": 
 HOME = {"codex": ".codex", "claude": ".claude", "antigravity": ".gemini", "cursor": ".cursor"}
 RESUME = {"codex": "resume", "claude": "--resume", "antigravity": "--conversation", "cursor": "--resume"}
 EFFORT = choices.LEVELS["codex"]
+# Match the launch gate. Only a host-admitted exact resume may reserve its
+# own ID while the client is starting, never a selector or an old session.
+RESUME_WINDOW = 30
 ERRORS = (OSError, Refused, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError)
 
 
@@ -211,6 +214,8 @@ def update(sid, cid, **changes):
         if all(rec.get(k)==v for k,v in changes.items()):
             return
         rec.update(changes)
+        if changes.get("verified") or "exitCode" in changes:
+            rec.pop("resumePendingUntil", None)
         if rec.get("resumedFrom") and not rec.get("outcome") and (rec.get("verified") or "exitCode" in rec):
             ok = rec.get("verified") and row["status"]=="active"
             rec["outcome"] = "confirmed" if ok else "failed"
@@ -372,24 +377,30 @@ def evidence(host, row):
 class ActiveClaude(Refused):
     def __init__(self, term):
         self.term = term
-        super().__init__(f"Terminal {term} is running this Claude session. Return there.\n"
-                         f"终端 {term} 正在运行此 Claude 会话，请返回原终端。")
+        super().__init__(f"This Claude session is starting or running in {term}. Check there first.\n"
+                         f"此 Claude 会话正在启动或运行，请先核对原终端 {term}。")
 
 
 def check_claude(s, row):
-    """A matching registration is a locator, never evidence of a live writer."""
+    """Only a validated pending admission or a fresh lease can block a resume."""
     rec = row["recovery"]
-    keys = ("engine", "volume", "volumeIdentity", "sessionId")
+    keys = ("engine", "volume", "volumeIdentity")
+    target = rec.get("sessionId")
     if (rec.get("source") != "container" or rec.get("unconfirmed")
-            or not native_id(rec.get("sessionId")) or not all(rec.get(k) for k in keys)):
+            or not native_id(target) or not all(rec.get(k) for k in keys)):
         return
     end = min(read_deadline() or float("inf"), time.monotonic() + 4)
     with read_window(end - time.monotonic()):
-        for other in s["sessions"].values():
+        # Prioritize exact matches within the shared deadline. An observer
+        # may not yet have recorded a running client's native session ID.
+        def priority(item):
+            return (item.get("recovery") or {}).get("sessionId") != target
+        for other in sorted(s["sessions"].values(), key=priority):
             data = other.get("recovery") or {}
             if (other["id"] == row["id"] or other["status"] != "active"
                     or other["agent"] != "claude" or other.get("mode") != "run"
                     or data.get("source") != "container" or data.get("unconfirmed")
+                    or data.get("sessionId") not in (None, "", target)
                     or "exitCode" in data or any(data.get(k) != rec[k] for k in keys)):
                 continue
             try:
@@ -399,7 +410,11 @@ def check_claude(s, row):
                 require(docker(host, "info", "-f", "{{.ID}}") == rec["engine"])
                 current = container(host, other, rec["volume"])
                 require(all(data.get(k) == v for k, v in current.items()))
-                probe(host, other, rec["sessionId"], "lease")
+                until = data.get("resumePendingUntil")
+                pending = (data.get("sessionId") == target and not data.get("verified")
+                           and type(until) in (float, int) and 0 < until - time.time() <= RESUME_WINDOW)
+                if not pending:
+                    probe(host, other, target, "lease")
                 host.guard()
                 require(marked(other))
             except ERRORS:

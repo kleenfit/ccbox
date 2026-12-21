@@ -23,8 +23,8 @@ def wait(grant, registration):
                 break
             status = line[:-1].decode("ascii")
             if re.fullmatch(r"term_[A-Za-z0-9_.-]{1,195}", status):
-                sys.exit(f"ccbox: Claude is active on this profile and session. Not started. Return to {status}.\n"
-                         f"同一配置卷的 Claude 会话仍在运行，未重复恢复。请返回原终端 {status}。")
+                sys.exit(f"ccbox: Claude is starting or running on this profile and session. Not started. Check {status}.\n"
+                         f"同一配置卷的 Claude 会话正在启动或运行，未重复恢复。请核对原终端 {status}。")
             if status != "registered":
                 break
             registration = ""

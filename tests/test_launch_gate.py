@@ -154,6 +154,8 @@ echo CLIENT
             (self.home / "lease").write_text(json.dumps(dict(verified=True, sessionId=ID)))
             info = self.project.stat()
             row = DuplicateResume.row("old", ID)
+            # The client already owns the native lease, ahead of its observer.
+            row["recovery"]["sessionId"] = None
             row.update(pid=os.getpid(), priv=str(original), cid="b"*64, runtime="rt", root=str(ROOT),
                        project=path, common=str(self.project / ".git"), branch=tree["branch"],
                        tree=tree["id"], worktree="tree", instance="pty:v1", device=info.st_dev, inode=info.st_ino)
@@ -236,7 +238,8 @@ class DuplicateResume(unittest.TestCase):
         self.actual = self.enterContext(patch.object(recovery, "container", return_value=dict(
             image="base", containerStart="start", volumeIdentity="volume", mountIdentity="mounts")))
         self.live = self.enterContext(patch.object(recovery, "probe"))
-        self.register = self.enterContext(patch.object(db.policy, "register", side_effect=LookupError("allowed")))
+        self.register = self.enterContext(patch.object(db.policy, "register", wraps=db.policy.register,
+                                                      side_effect=LookupError("allowed")))
 
     @staticmethod
     def row(name, sid):
@@ -265,7 +268,7 @@ class DuplicateResume(unittest.TestCase):
         self.old["title"] = self.new["title"] = "same"
         for change in (dict(volume="ccbox-other"), dict(volumeIdentity="recreated"),
                        dict(sessionId=evidence.B), dict(engine="other"), dict(unconfirmed=True),
-                       dict(sessionId=None), dict(exitCode=0)):
+                       dict(exitCode=0), dict(volume="ccbox-other", sessionId=None)):
             with self.subTest(change=change), patch.dict(self.meta, change):
                 with self.assertRaisesRegex(LookupError, "allowed"):
                     db.record(self.s, self.row("new", ID), None)
@@ -278,6 +281,69 @@ class DuplicateResume(unittest.TestCase):
                         patch.dict(self.meta, mountIdentity="other")):
             with invalid, self.assertRaisesRegex(LookupError, "allowed"):
                 db.record(self.s, self.row("new", ID), None)
+
+    def test_missing_id_uses_only_matching_live_lease(self):
+        self.meta["sessionId"] = None
+        with self.assertRaises(recovery.ActiveClaude) as busy:
+            db.record(self.s, self.new, None)
+        self.assertEqual(busy.exception.term, "term_old")
+        self.live.assert_called_once_with(self.checked.return_value, self.old, ID, "lease")
+        self.assertIsNone(self.meta["sessionId"])
+        self.live.side_effect = recovery.Refused("absent or different lease")
+        with self.assertRaisesRegex(LookupError, "allowed"):
+            db.record(self.s, self.new, None)
+        self.assertIsNone(self.meta["sessionId"])
+
+    def test_parallel_exact_resumes_only_one_admitted_before_lease(self):
+        import concurrent.futures
+        import threading
+        home = new_fixture("resume-")
+        wait = threading.Barrier(2)
+        self.live.side_effect = recovery.Refused("client not ready")
+        def admit(name):
+            row = self.row(name, ID)
+            priv = home / name
+            priv.mkdir()
+            row.update(priv=str(priv), role="worker", pid=os.getpid())
+            (priv / "pid").write_text(str(row["pid"]))
+            (priv / "cid").write_text(row["cid"])
+            wait.wait(timeout=4)
+            try:
+                with db.locked() as state:
+                    db.record(state, row, None)
+            except recovery.Refused as error:
+                return str(error)
+            return "admitted"
+        self.register.side_effect = None
+        with patch.dict(os.environ, HOME=str(home)):
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(admit, ("first", "second")))
+            self.assertEqual(results.count("admitted"), 1, results)
+            with db.locked() as state:
+                winner, = state["sessions"].values()
+                self.assertIn(winner["term"], " ".join(results))
+                # Without a live lease this must not become a permanent veto.
+                with patch.object(recovery.time, "time", return_value=recovery.time.time()+60):
+                    recovery.check_claude(state, self.new)
+                winner["status"] = "closed"
+                recovery.check_claude(state, self.new)
+
+    def test_pending_exact_never_blocks_other_targets_and_clears_on_observation(self):
+        from contextlib import nullcontext
+        self.meta.update(resumePendingUntil=recovery.time.time()+29)
+        self.live.side_effect = recovery.Refused("no lease")
+        for different in (dict(sessionId=evidence.B), dict(volumeIdentity="other"),
+                          dict(containerStart="replacement"), dict(exitCode=0)):
+            with patch.dict(self.meta, different):
+                recovery.check_claude(self.s, self.new)
+        self.live.assert_not_called()
+        for changes in (dict(verified=True), dict(exitCode=0)):
+            with patch.dict(self.meta, {}), patch.object(recovery, "locked", return_value=nullcontext(self.s)), \
+                    patch.object(recovery, "commit"):
+                recovery.update("old", "old", **changes)
+                self.assertNotIn("resumePendingUntil", self.meta)
+                recovery.check_claude(self.s, self.new)
+        self.assertEqual(self.live.call_count, 1)
 
     def test_parse_explicit_only_no_auto_fork(self):
         def choice(*args):

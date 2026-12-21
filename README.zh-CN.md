@@ -140,6 +140,14 @@ Claude 新配置采用 `remoteControlAtStartup: false`。普通启动和原生�
 
 3. **在宿主机**由 Owner 用 `"$CCBOX" lead` 查看会话并任命主管。任命后在容器内再次执行 `orca team me`。原生 Coordinator 身份不授予职级。手动启动且无主管的 Worker 可以独立工作。
 
+### 员工与恢复
+
+[员工页](docs/team-controls.md)只列 ccbox 登记的受管 Agent。空表不查 Orca，身份不明时只读。按 `X` 查异常恢复，`C` 查收尾。用 `Tab` 选职级，小写 `o` 切换 Director 与 OD，`Enter` 确认，`Esc` 取消。只有 Owner 能授予可跨项目管理的 OD 权限。
+
+编号命令请用 `ccbox lead </dev/null` 重定向清单里的编号，不能套用交互树编号。无编号 `ccbox lead --off` 也会撤销受管 shell 的管理职级。若提示撤权未完成，用 `ccbox lead list` 逐项复核。
+
+请在目标 Orca 工作树打开终端。允许进入树内普通子目录。启用桥时，若用 `cd` 跨到其他检出，启动或恢复会在 Docker 启动前被拒绝。受管 Claude 恢复优先用 `ccbox --resume <UUID>`。交互选择器和 `--continue` 无法提前确定目标 ID，请先核对原终端。
+
 ## 海港图鉴示例
 
 虚构项目“海港图鉴”要增加地图图例。三人各用一棵 Git 工作树。图中箭头表示派工关系，侧栏父节点、分支基点与汇报关系可以分别指定。

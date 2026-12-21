@@ -39,26 +39,30 @@ def preference(*, write=None):
 def help_text():
     if preference() == "zh-CN":
         return """ccbox lead  宿主管理
-↑↓ 选择员工，←→ 折叠或展开，Tab 选择职级，O 或 Shift+D 切换 Director / OD。
+↑↓ 选择员工，←→ 折叠或展开，Tab 选择职级，按小写 o 切换 Director / OD。
 S 设置，L 选择 English / 简体中文，Enter 保存，Esc 取消。默认 English。
 空格切换统一职级，I 切换 Codex 独立后台。OD 可跨项目管理，降级不撤回已发操作。
 C 只读收尾，H 正常退出，X 异常会话，R 刷新，Q 退出。
-未登记、未核验或失联会话只读。cd 不会切换 Orca 工作区。
+只列 ccbox 登记的受管员工。状态未知时只读。cd 不会切换 Orca 工作区。
 ccbox lead list  受管登记 JSON。任命用 ccbox lead appoint SID ROLE。
-旧编号方式  ccbox lead N / ccbox lead --off [N]（省略 N 撤销全部）。"""
+编号仅取自 ccbox lead </dev/null，不能使用交互树编号。
+ccbox lead N / ccbox lead --off [N]。省略 N 撤销所有管理职级，包括受管 shell。"""
     return """ccbox lead  Host controls
-Up/down select, left/right fold, Tab cycles roles, O or Shift+D switches Director / OD.
+Up/down select, left/right fold, Tab cycles roles, press o to switch Director / OD.
 S settings, L selects English / 简体中文, Enter saves, Esc cancels. Default English.
 Space toggles shared roles. I toggles Codex isolation. OD can manage across projects.
 Demotion cannot undo issued actions. C closeout (read-only), H exit history,
 X recovery, R refresh, Q quit.
-Unregistered, unverified and lost sessions are read-only. cd does not switch Orca workspaces.
+Registered ccbox agents only. Unknown rows are read-only. cd does not switch Orca workspaces.
 ccbox lead list  Registry JSON. Assign a role with ccbox lead appoint SID ROLE.
-Legacy numbers  ccbox lead N / ccbox lead --off [N] (omit N to revoke all)."""
+Use numbers from ccbox lead </dev/null only. Never use interactive tree numbers.
+ccbox lead N / ccbox lead --off [N]. Omit N to revoke all roles, including managed shells."""
 
 
 # Translate host-owned status and reason fields only, never paths, names or IDs.
 _MESSAGES = {
+    "没有这个员工编号，请刷新": "No such staff number. Refresh first",
+    "员工身份未核实，不能修改职级": "Staff identity unverified. Role unchanged",
     "已回收": "Closed", "已交接": "Handed off", "已续接": "Resumed", "续接未确认": "Unverified",
     "已处理或冻结": "Frozen", "身份不明": "Unknown ID", "任务已终止": "Terminated",
     "已交付": "Submitted", "正常退出": "Normal exit", "已停止": "Stopped",
@@ -172,7 +176,6 @@ _MESSAGES = {
     "工作树已被其他容器占用": "Worktree in use by another container",
     "目标已占用": "Target in use",
     "无法核实原始实例": "Original instance unverified",
-    "未登记的终端只读": "Unregistered terminals are read-only",
     "无法核实宿主、会话或操作结果": "Host, session or outcome unverified",
 }
 

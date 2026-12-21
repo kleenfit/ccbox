@@ -153,15 +153,18 @@ class CLI(unittest.TestCase):
         (admin / "gitdir").write_text(str(sibling / ".git"))
         self.rejected(cwd=child)
 
-    def test_lead_assignment(self):
+    def test_unregistered_temp_marker_cannot_appoint_or_revoke(self):
         d = self.home / "ccbox-orca.fixture"
         d.mkdir()
         (d / "pid").write_text(str(os.getpid()))
         (d / "info").write_text("codex\nproject\nterm_fixture\n12-01 12:00\n")
-        for options, expected in [(("1",), True), (("--off", "1"), False), (("1",), True), (("--off",), False)]:
-            result = self.invoke("lead", *options, CCBOX_DRYRUN="")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((d / "lead").exists(), expected)
+        result = self.invoke("lead", "1", CCBOX_DRYRUN="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((d / "lead").exists())
+        (d / "lead").touch()
+        for options in [("--off", "1"), ("--off",)]:
+            self.invoke("lead", *options, CCBOX_DRYRUN="")
+            self.assertTrue((d / "lead").exists())
 
     def test_dryrun_never_contacts_daemon_or_changes_role(self):
         self.plan("uninstall", stdin="y\ny\n")

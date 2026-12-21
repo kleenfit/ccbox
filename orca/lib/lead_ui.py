@@ -70,7 +70,7 @@ def tree(rows, folded):
         parent = row["manager"]
         children.setdefault(parent if parent in rows else None, []).append(sid)
     for group in children.values():
-        group.sort(key=lambda sid: (bool(rows[sid].get("external")), rows[sid]["project"].casefold(), sid))
+        group.sort(key=lambda sid: (rows[sid]["project"].casefold(), sid))
     numbers, counts, visible = {}, {}, []
 
     def visit(parent, prefix, show):
@@ -278,9 +278,7 @@ class Closeout(Page):
 
 class Screen(Page):
     SOURCES = {
-        "managed": ("Managed", "受管"), "host": ("Host", "非受管"),
-        "failed": ("Reg err", "登记失败"), "unverified": ("Check", "待核实"),
-        "lost": ("Lost", "失联"), "disconnected": ("Check", "疑断链"),
+        "managed": ("Managed", "受管"), "disconnected": ("Check", "疑断链"),
         "closing": ("Closing", "关闭中"), "unknown": ("Unknown", "未知"),
     }
 
@@ -289,27 +287,16 @@ class Screen(Page):
 
     def readonly_note(self, row):
         notes = {
-            "host": ("Host / unmanaged · read-only", "宿主非受管 · 只读"),
-            "failed": ("Registration failed · read-only", "登记失败 · 只读"),
-            "unverified": ("Registration unverified · read-only", "登记未核实 · 只读"),
-            "lost": ("Lost · read-only · C to check", "失联 · 只读 · 按 C 复核"),
             "disconnected": ("Possible disconnect · read-only · C to check", "疑似断链 · 只读 · 按 C 复核"),
             "closing": ("Closing · read-only", "关闭中 · 只读"),
         }
         return self.t(*notes.get(row.get("source"), ("Unverified · read-only", "未核实 · 只读")))
 
     def summary(self):
-        """Text supplement for a redirected lead console. No numeric appointment IDs."""
-        if self.native_unknown:
-            yield self.t("Orca status unknown · read-only", "Orca 状态未知 · 只读")
-        elif not self.rows:
-            yield self.t("No staff or local Orca terminals", "未见员工或本地 Orca 终端")
-        for row in self.rows.values():
-            state = self.readonly_note(row) if row["readOnly"] else self.origin(row)
-            yield clean("  ".join([state, CLIENTS.get(row["agent"], row["agent"]),
-                                   row.get("term", row["id"]), row["project"]]))
-            if row.get("treeHint"):
-                yield self.t("Check Orca workspace before --resume", "请核对 Orca 工作区后再 --resume")
+        """Redirected output uses the same order as the legacy numeric command."""
+        for number, row in enumerate(self.rows.values(), 1):
+            role = self.readonly_note(row) if row["readOnly"] else ROLES[row["role"]]
+            yield clean(f'{number:2d}  {role}  {CLIENTS[row["agent"]]}  {row["id"]}  {row["project"]}')
 
     def __init__(self, load, change, defaults, closeout=None, *, recovery=None, recover=None,
                  language=None):
@@ -487,7 +474,7 @@ class Screen(Page):
                 self.options["codexIsolation"] = enabled
         elif key in ("\r", "\n"):
             self.confirm()
-        elif key in ("o", "O", "D", "\t") and (self.settings or self.selected):
+        elif key in ("o", "O", "\t") and (self.settings or self.selected):
             if self.settings:
                 role = self.options[self.field()]
             elif self.rows[self.selected].get("readOnly"):
@@ -554,11 +541,10 @@ class Screen(Page):
                 extra += self.t(" X Lost" if compact else "  X Recovery", "  X 异常会话")
             title = "ccbox lead" if compact else "ccbox lead  1 / 2"
             settings = self.t("S Set", "S 默认") if compact else self.t("S Settings", "S 启动权限")
-            count = "?" if self.native_unknown else str(len(self.rows))
-            label = self.t("Sessions", "会话") if any(r.get("external") for r in self.rows.values()) else self.t("Staff", "当前员工")
-            line(f"{title}  {label} {count}  {settings}" + extra)
+            label = self.t("Staff", "当前员工")
+            line(f"{title}  {label} {len(self.rows)}  {settings}" + extra)
             if self.native_unknown:
-                line(self.t("Orca status unknown · read-only · R refresh", "Orca 状态未知 · 只读 · 按 R 刷新"))
+                line(self.t("Unknown rows are read-only · R refresh", "未知员工只读 · 按 R 刷新"))
             w = min(16, max((len(v) for v in self.numbers.values()), default=1) + 1)
             rw, aw, sw = (11, 12, 8) if compact else (12, 13, 10)
             line("    " + column(self.t("No.", "序号"), max(4, w)) + column(self.t("Role", "职级"), rw) +
@@ -572,12 +558,12 @@ class Screen(Page):
                 closed = count and sid in self.folded
                 node = "+ " if closed else "- " if count else "  "
                 prefix = ("> " if sid == self.selected else "  ") + node
-                prefix += column("—" if row.get("external") else self.numbers[sid], max(4, w))
+                prefix += column(self.numbers[sid], max(4, w))
                 agent, role = row["agent"], row["role"]
                 state = self.t("Pending", "待交接") if row.get("pending") else row["status"]
                 if row.get("source") and (row.get("readOnly") or not row.get("pending")):
                     state = self.origin(row)
-                rank = self.t("Read-only", "只读") if row.get("external") else ROLES[role]
+                rank = ROLES[role]
                 head = prefix + column(rank, rw) + column(CLIENTS.get(agent, agent), aw)
                 head += column(state, sw) + (f"[+{count}] " if closed else "")
                 line(head + clip(clean(row["project"]), width - sum(map(cells, head)), True),
@@ -588,25 +574,22 @@ class Screen(Page):
                 manager = row["manager"]
                 if manager in self.rows:
                     who = "#" + self.numbers[manager] + " " + clean(manager)
+                elif manager:
+                    who = self.t("Outside staff list  ", "不在员工清单内  ") + clean(manager)
                 else:
                     who = self.t("Independent", "独立") if row["role"] in ("director", "od") else self.t("Unassigned", "待指定")
                     if (manager is None and row["role"] == "worker" and row.get("native") is False
                             and not any(row.get(k) for k in ("creator", "job", "pending"))):
                         who = self.t("Independent Worker", "独立 Worker")
-                if row.get("external"):
-                    line(self.t("Terminal  ", "终端  ") + clean(row["term"]))
-                else:
-                    line(self.t("Session  ", "会话  ") + clean(row["id"]) + "  ·  " + self.notice(row["status"]))
+                line(self.t("Session  ", "会话  ") + clean(row["id"]) + "  ·  " + self.notice(row["status"]))
                 line(self.readonly_note(row) if row.get("readOnly") else self.t("Manager  ", "直属  ") + who)
                 line(self.t("Path  ", "目录  ") + clip(clean(row["project"]), width-6, True))
-                if row.get("treeHint"):
-                    line(self.t("Check Orca workspace before --resume", "请核对 Orca 工作区后再 --resume"))
                 if row.get("pending"):
                     line(self.t("Handover  ", "待交接  ") + self.notice(row["pending"]))
                 if self.proposed:
                     label = self.t("Proposed  ", "拟改为  ")
                     line(label + ROLES[self.proposed], len(label) if self.proposed == "od" else None)
-            elif self.rows or not self.native_unknown:
+            else:
                 line(self.t("Session changed. Use ↑ ↓ to select again", "会话已变化，请用 ↑ ↓ 重新选择") if self.rows else self.t("No staff registered", "当前没有员工"))
         if not self.interrupted and not self.closing:
             if self.message:
@@ -620,7 +603,7 @@ class Screen(Page):
                 line(self.t("Unsaved    Enter confirm    Esc cancel", "尚未提交    Enter 确认    Esc 取消"))
             hints = [(self.t("↑↓client Space all", "↑↓客户端 空格统一") if self.settings else
                       self.t("↑↓select ←→tree", "↑↓选人 ←→层级")) +
-                     self.t(" Tab role O/Shift+D OD", " Tab职级 O/Shift+D 切换OD"),
+                     self.t(" Tab role  o toggle OD", " Tab职级  o 切换OD"),
                      self.t("Enter save Esc cancel R refresh S page Q quit",
                             "Enter 确认  Esc 取消  R 刷新  S 切页  Q 退出")]
             if not self.settings and self.rows.get(self.selected, {}).get("readOnly"):

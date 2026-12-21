@@ -1,5 +1,12 @@
 # Change history
 
+## v0.1.2
+
+- The staff page and numbered commands use registered agents. Bulk revocation still checks privileged shells. Unknown identities stay read-only.
+- Press `o` to toggle Director and OD. Confirm with Enter or cancel with Esc. The previous Shift+D shortcut has been removed.
+- Managed Claude resumes check a matching process lease even when the registry lacks the native ID. A short reservation covers concurrent requests for the same explicit ID on the same profile volume.
+- Added offline checks for worktree-scoped terminal lookups, launch boundaries, shell revocation and concurrent resumes. See [team controls](docs/team-controls.md).
+
 ## Initial source distribution
 
 The first 18 commits reconstruct successive development stages. The maintainer identity records who prepared this history. The timestamps reflect reconstruction, and some intermediate snapshots lack build or test inputs. Use the current `main` checkout for installation.

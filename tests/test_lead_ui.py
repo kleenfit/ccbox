@@ -107,6 +107,24 @@ class Navigation(unittest.TestCase):
             self.assertTrue(self.screen.key(k))
         return self.screen.selected
 
+    def test_o_only_with_confirmation_on_both_pages(self):
+        self.key("down", "D", "d", "\r")
+        self.assertFalse(self.host.changes)
+        self.key("o")
+        self.assertEqual(self.screen.proposed, "od")
+        self.key("\x1b", "\r")
+        self.assertFalse(self.host.changes)
+        self.key("o", "\r")
+        self.assertEqual(self.host.changes[-1][:2], ("b", "od"))
+        self.key("O", "\r")
+        self.assertEqual(self.host.changes[-1][:2], ("b", "director"))
+        self.key("s", "\t", "\t", "D")
+        self.assertEqual(self.screen.options["all"], "director")
+        self.key("o", "\x1b")
+        self.assertEqual(self.screen.options["all"], "worker")
+        self.key("\t", "\t", "o", "\r")
+        self.assertEqual(self.screen.saved["all"], "od")
+
     def test_folding_and_numbers(self):
         self.assertEqual(self.screen.numbers, dict(a="1", b="2", c="2.1", d="2.1.1", e="2.2"))
         self.assertEqual(self.key("down", "right", "right"), "d")
@@ -128,7 +146,7 @@ class Navigation(unittest.TestCase):
         self.assertEqual(self.host.changes, [("a", "worker", 1)])
         self.key("O", "\r")
         self.assertEqual(len(self.host.changes), 1)
-        self.key("\t", "\t", "D", "\r")
+        self.key("\t", "\t", "o", "\r")
         self.assertEqual(self.host.changes[-1], ("a", "od", 2))
         self.assertEqual(self.host.data["defaults"]["all"], "worker")
 
@@ -158,7 +176,7 @@ class Navigation(unittest.TestCase):
         self.assertEqual(self.screen.numbers["a"], "1.1.1")
 
     def test_client_preferences_survive_unified_mode(self):
-        self.key("s", " ", "down", "\t", "\t", "D", "\r")
+        self.key("s", " ", "down", "\t", "\t", "o", "\r")
         self.assertEqual(self.screen.saved["codex"], "od")
         self.assertFalse(self.screen.saved["unified"])
         self.key(" ", "\t", "\r")
@@ -210,9 +228,9 @@ class Navigation(unittest.TestCase):
             self.key("R")
 
     def test_compact_layout_warning_and_width(self):
-        self.key("down", "left", "D")
+        self.key("down", "left", "o")
         text = self.screen.draw(48, 14, False)
-        for expected in ("[+3]", "降级无法撤销", "Shift+D", "Q 退出"):
+        for expected in ("[+3]", "降级无法撤销", "o 切换OD", "Q 退出"):
             self.assertIn(expected, text)
         for line in text.splitlines():
             self.assertLess(sum(map(ui.cells, re.sub(r"\x1b\[[HKJ]", "", line))), 48)
@@ -371,7 +389,7 @@ class Language(unittest.TestCase):
 
     def test_english_pages_messages_and_stale_edit(self):
         screen = self.open()
-        self.assertIn("OD spans projects", self.press(screen, "down", "D"))
+        self.assertIn("OD spans projects", self.press(screen, "down", "o"))
         self.host.data["version"] += 1
         self.assertIn("Not saved", self.press(screen, "\r"))
         self.assertIn("Staff", self.press(screen, "r"))
@@ -462,13 +480,13 @@ class RealPTY(unittest.TestCase):
     def test_arrows_red_od_cancel_commit_defaults_and_exit(self):
         screen = self.start()
         self.assertIn("\x1b[31mO_Director\x1b[0m", screen)
-        self.assertIn("Shift+D", screen)
+        self.assertIn("o 切换OD", screen)
         self.assertIn("会话  b", self.frame(b"\x1b[B"))
         self.assertIn("[+3]", self.frame(b"\x1b[D"))
         self.assertIn("会话  b", self.frame(b"\x1b[C"))
         self.assertIn("会话  c", self.frame(b"\x1b[C"))
         self.assertIn("会话  b", self.frame(b"\x1b[A"))
-        self.assertIn("OD 可跨项目管理和查询", self.frame(b"D"))
+        self.assertIn("OD 可跨项目管理和查询", self.frame(b"o"))
         self.assertIn("已取消", self.frame(b"\x1b"))
         self.assertIn("拟改为", self.frame(b"O"))
         self.assertIn("已核实 b od", self.frame(b"\r"))

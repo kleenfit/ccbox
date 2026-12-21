@@ -64,9 +64,12 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(args[2:], ("--terminal", "term_shell"))
                 return dict(terminal=self.shown)
             if args[:2] == ("agent", "list"):
+                self.assertEqual(args[2:], ("--worktree", scope.selector(scope.tree_of(self.l))))
                 return dict(agents=[], truncated=False, hostScope=dict(hostIds=["local"], omittedHostIds=[]))
             result = original(*args)
             if args[:2] == ("terminal", "list"):
+                self.assertEqual(args[2:], ("--worktree", scope.selector(scope.tree_of(self.l)),
+                                            "--limit", "10000"))
                 for row in result["terminals"]:
                     row.setdefault("leafId", "leaf-" + row["handle"])
                     row.setdefault("tabId", "tab-" + row["handle"])
@@ -177,9 +180,34 @@ class Boundaries(unittest.TestCase):
             self.issue()
         self.assertEqual("prepared", self.d["stopPlan"]["phase"])
         self.host.extra.pop()
-        partial = dict(original("terminal", "list"), totalCount=100)
+        partial = dict(original("terminal", "list", "--worktree", scope.selector(scope.tree_of(self.l)),
+                                "--limit", "10000"), totalCount=100)
         with patch.object(self.host, "call", return_value=partial), self.assertRaisesRegex(Refused, "inventory"):
             scope.inventory(self.host, scope.tree_of(self.d), "start")
+        self.issue()
+
+    def test_unavailable_target_inventory_does_not_fall_back_or_issue(self):
+        (self.priv / "lead").touch()
+        original = self.host.call
+        calls = []
+        def unavailable(*args):
+            if args[:2] == ("terminal", "list"):
+                calls.append(args)
+                raise OSError("offline")
+            return original(*args)
+        expected = ("terminal", "list", "--worktree", scope.selector(scope.tree_of(self.l)), "--limit", "10000")
+        with patch.object(self.host, "call", side_effect=unavailable), \
+             patch.object(cli, "verify", return_value=self.host), patch.object(cli, "commit") as commit:
+            with self.assertRaisesRegex(Refused, "Start not sent"):
+                cli.gate(self.team, self.d, ["orchestration", "worker-start", "--spec", "synthetic",
+                                             "--agent", "codex", "--worktree", "current"])
+            commit.assert_not_called()
+            self.assertEqual(calls, [expected])
+        self.begin()
+        with patch.object(self.host, "call", side_effect=unavailable), self.assertRaisesRegex(Refused, "not sent"):
+            self.issue()
+        self.assertEqual(calls, [expected, expected])
+        self.assertEqual("prepared", self.d["stopPlan"]["phase"])
         self.issue()
 
     def test_current_preflight_is_scoped_and_never_treats_new_child_as_current(self):

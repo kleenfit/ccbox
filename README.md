@@ -140,6 +140,14 @@ New Claude profiles start with `remoteControlAtStartup: false`. Normal launches 
 
 3. **On the host**, the owner uses `"$CCBOX" lead` to inspect sessions and appoint a manager. Check `orca team me` again inside the container. A coordinator handle grants no role. A manual Worker without a manager can work independently.
 
+### Staff and recovery
+
+The [staff page](docs/team-controls.md) lists registered ccbox agents only. An empty list makes no Orca calls. An unverified row is read-only. Use `X` for recovery or `C` for closeout. Press `Tab` to select a role, lowercase `o` to toggle Director and OD, `Enter` to confirm or `Esc` to cancel. Only the owner can grant OD, which allows cross-project management.
+
+Use numbers from `ccbox lead </dev/null` for numbered commands. The interactive tree has its own numbering. Running `ccbox lead --off` without a number also revokes management roles held by registered shells. If revocation is incomplete, check `ccbox lead list` before proceeding.
+
+Open the terminal in the intended Orca worktree. An ordinary subdirectory is allowed. Changing into a different checkout with `cd` blocks a bridge-enabled launch or resume before Docker starts. For managed Claude resumes, prefer `ccbox --resume <UUID>`. Check the original terminal before using the interactive picker or `--continue` because the selected ID is unknown in advance.
+
 ## Harbor Atlas example
 
 In this fictional project, a team adds a legend to a harbor map. Each role works in a separate Git worktree. The arrows show who assigns the work. A tree's sidebar parent and its Git base are independent of that relationship.

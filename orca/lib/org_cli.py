@@ -14,10 +14,10 @@ import org_stop
 import terminal_scope
 import org_review
 import org_recovery as recovery
-from org_state import (ROOT, DEFAULTS, SESSION, Local, badge, change, commit, current, join, eligible,
+from org_state import (ROOT, DEFAULTS, Local, badge, change, commit, current, join, eligible,
                        leave, locked, public, read_window, stale, validate_defaults, verify)
 from worktree_dispatch import LABELS, docker, own_run
-from worktree_host import Refused, read, require, token
+from worktree_host import Refused, require, token
 from grant_dispatch import cid_for
 
 
@@ -66,7 +66,46 @@ def closeout(sid=None):
 
 def console_view(s):
     import lead_sessions
-    return lead_sessions.overview(s, view(s))
+    return lead_sessions.overview(s)
+
+
+def numbered(pick, off):
+    """Never resolve a legacy number through a directory or a display label."""
+    import lead_sessions
+    require(off in ("", "1") and (pick or off))
+
+    def order(s):
+        if pick:
+            rows = lead_sessions.staff(s)
+        else:
+            # Bulk revocation follows authority, including managed shells.
+            # Do not touch ordinary Workers or clear their pending handovers.
+            rows = [r for r in s["sessions"].values()
+                    if r["status"] not in ("lost", "closed") and r["role"] != "worker"]
+        require(all(s["sessions"][r["id"]] is r for r in rows))
+        return s["version"], [r["id"] for r in rows]
+
+    snapshot = observe(order)
+    ids = snapshot[1]
+    if pick:
+        require(pick.isascii() and pick.isdigit() and len(pick) <= 4
+                and 1 <= int(pick) <= len(ids), "没有这个员工编号，请刷新")
+        ids = [ids[int(pick)-1]]
+    if not ids:
+        return
+    with locked() as s:
+        require(order(s) == snapshot, "管理关系已变更，请刷新")
+        for sid in ids:
+            lead_sessions.require_managed(s["sessions"][sid])
+        for sid in ids:
+            row = s["sessions"][sid]
+            if not off and row["role"] in ("director", "od"):
+                result = public(row)
+            else:
+                result = change(s, None, sid, "worker" if off else "leader")
+            print(json.dumps(result, ensure_ascii=False))
+            if off:
+                require(result["role"] == "worker" and not result.get("pending"), "下属尚未交接")
 
 
 def ui():
@@ -83,9 +122,7 @@ def ui():
             raise ValueError(str(e) if isinstance(e, Refused) else "核验失败，请刷新") from e
 
     def appoint(sid, role, version):
-        if sid.startswith("@orca/"):
-            raise ValueError("未登记的终端只读")
-        return access(lambda s: change(s, None, sid, role), version)["pending"] or "任命已更新"
+        return access(lambda s: operate(s, None, ["appoint", sid, role]), version)["pending"] or "任命已更新"
 
     def defaults(data, version):
         access(lambda s: preferences(s, data), version)
@@ -209,6 +246,9 @@ def operate(s, actor, args):
     if actor is not None and s["sessions"][actor].get("abandonFence"):
         require(cmd=="me","撤派或结果待核，仅可核对身份和指南，请联系直属主管")
     if cmd == "appoint" and len(a) in (2,3):
+        if actor is None:
+            import lead_sessions
+            lead_sessions.require_managed(s["sessions"][a[0]])
         manager = a[2] if len(a) == 3 else "auto"
         return change(s, actor, a[0], a[1], None if manager == "none" else manager)
     if cmd == "close" and len(a) == 1:
@@ -237,14 +277,6 @@ def operate(s, actor, args):
             return recovery.recover(s,a[0],a[2] if len(a)==3 else None)
         if cmd == "handoff" and len(a)==2:
             return recovery.handoff(s,a[0],a[1])
-        if cmd == "legacy" and len(a) == 2:
-            sid = read(Path(a[0]) / SESSION, 64).decode()
-            row = s["sessions"][sid]
-            require(str(Path(a[0]).resolve()) == row["priv"])
-            role = "worker" if a[1] == "off" else "leader"
-            if role == "leader" and row["role"] in ("director","od"):
-                return public(row)
-            return change(s, None, sid, role)
         if cmd == "list" and not a:
             return view(s)
         if cmd == "requests" and not a:
@@ -504,9 +536,13 @@ def main(mode, *args):
     if mode == "lead-summary" and not args:
         from lead_ui import Screen
         screen = Screen(lambda: observe(console_view), None, None)
+        if not screen.rows:
+            print(screen.t("No staff registered", "当前没有员工"), file=sys.stderr)
         for line in screen.summary():
             print(line)
         return
+    if mode == "lead-number" and len(args) == 2:
+        return numbered(*args)
     if mode == "check-workspace" and len(args) == 2:
         from lead_sessions import check_workspace
         return check_workspace(*args)
@@ -651,10 +687,15 @@ if __name__ == "__main__":
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
             Refused, RuntimeError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc,(Refused,ValueError)) else "无法核实宿主、会话或操作结果"
-        if sys.argv[1:2] in (["owner"], ["lead-summary"]):
+        if sys.argv[1:2] in (["owner"], ["lead-summary"], ["lead-number"]):
             import lead_text
             from lead_ui import clean
-            reason = clean(lead_text.message(reason, lead_text.preference()))
+            language = lead_text.preference()
+            reason = clean(lead_text.message(reason, language))
+            if sys.argv[1:2] == ["lead-number"] and sys.argv[3:] == ["1"]:
+                prefix = ("撤权未完成，请用 ccbox lead list 复核" if language == "zh-CN" else
+                          "Revocation incomplete. Check ccbox lead list")
+                reason = prefix + " · " + reason
         print("ccbox:",reason, file=sys.stderr)
         if sys.argv[1:2]==["team"] and sys.argv[3:4] in (["start"],["close"]):
             print("先复核 team receipt 或宿主 lead requests 与实际容器，勿盲目重试",file=sys.stderr)
