@@ -28,6 +28,19 @@ PORTABLE = ("test_native_public.py", "test_org_policy.py", "test_org_mail.py",
             "test_image_layers.py")
 
 
+# Keep slow Git and bridge fixtures on separate CI runners. Newly discovered
+# suites always run in core unless explicitly placed in another group.
+GROUPS = {
+    "inventory": {"test_worktrees.py"},
+    "dispatch": {"test_reuse.py", "test_target_stop.py"},
+    "lifecycle": {"test_release.py", "test_org_versions.py", "run-tests.sh"},
+}
+
+
+def group_for(name):
+    return next((group for group, members in GROUPS.items() if name in members), "core")
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -192,8 +205,8 @@ def run_one(path, env, sandbox=None):
     proc = subprocess.Popen([*cmd, str(path)], cwd=SOURCE, env=env,
                             stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        # The large Git inventory fixtures can exceed seven minutes on macOS runners.
-        timeout = 600 if path.name == "test_worktrees.py" else 420
+        # Large Git inventory and reuse cases can take over eight minutes in CI.
+        timeout = 840 if path.name in {"test_worktrees.py", "test_reuse.py"} else 420
         code = proc.wait(timeout=timeout)
     except BaseException:
         if proc.poll() is None:
@@ -215,7 +228,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=("portable", "check", "suite", "history"))
     parser.add_argument("test", nargs="?")
+    parser.add_argument("--group", choices=("core", *GROUPS), help="run one macOS check group")
     args = parser.parse_args()
+    require(not args.group or args.command == "check", "--group requires check")
     require((args.command == "suite") == bool(args.test), "suite needs one exact test filename")
     if args.command == "history":
         from maint_history import show
@@ -231,6 +246,10 @@ def main():
         print("PASS portable", len(PORTABLE))
         return
     require(sys.platform == "darwin", "check/suite require macOS and sandbox-exec")
+    if args.group:
+        scripts = [p for p in scripts if group_for(p.name) == args.group]
+        require(scripts, "empty check group")
+        print("Check group", args.group, flush=True)
     if args.test:
         scripts = [p for p in scripts if p.name == args.test]
         require(len(scripts) == 1, "unknown suite")

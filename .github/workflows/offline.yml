@@ -10,11 +10,21 @@ permissions:
 
 jobs:
   test:
-    name: Offline suite on ${{ matrix.system }}
+    name: Offline suite on ${{ matrix.system }} (${{ matrix.group }})
     strategy:
       fail-fast: false
       matrix:
-        system: [ubuntu-24.04, macos-15]
+        include:
+          - system: ubuntu-24.04
+            group: portable
+          - system: macos-15
+            group: core
+          - system: macos-15
+            group: inventory
+          - system: macos-15
+            group: dispatch
+          - system: macos-15
+            group: lifecycle
     runs-on: ${{ matrix.system }}
     timeout-minutes: 35
     steps:
@@ -26,13 +36,16 @@ jobs:
           submodules: false
           lfs: false
       - name: Check offline permissions, consent and client contracts
+        if: matrix.group == 'portable' || matrix.group == 'core'
         run: python3 -IB tools/maint.py portable
       - name: Verify macOS installation, selection, mail and lifecycle fixtures
         if: runner.os == 'macOS'
+        env:
+          TEST_GROUP: ${{ matrix.group }}
         run: |
           # Initialize Apple's tool lookup cache before the sandbox restricts writes.
           /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/git --version
           /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 --version
           ./ccbox --help
           python3 -IB tools/install.py --dry-run
-          python3 -IB tools/maint.py check
+          python3 -IB tools/maint.py check --group "$TEST_GROUP"
