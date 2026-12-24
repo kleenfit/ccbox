@@ -1,6 +1,6 @@
 # Host operations
 
-[Start here](../README.md) · [中文入门](../README.zh-CN.md) · [Team operations](team.md)
+[Start here](../README.md) · [中文入门](../README.zh-CN.md) · [Image updates](image-updates.md) · [Team operations](team.md)
 
 ## Prepare the host
 
@@ -30,7 +30,7 @@ Stop on any error or name collision. Inspect `Dockerfile` and `.dockerignore`. T
 docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
 ```
 
-The launcher asks Docker to pull the base and prepares the bridge. The label for a default build should read `claude codex`. Keep the verified image ID. Leave the same variables set for each launch. If Docker reports insufficient CPUs or memory, choose limits within the local engine budget, for example `export CCBOX_CPUS=1 CCBOX_MEMORY=2g`.
+The launcher pulls the base, builds under a temporary `ccbox:initial-` tag and checks that the destination is still free before tagging the result and preparing the network. If the destination changes, preserve the temporary image for review. The default label should read `claude codex`. Record the full image ID for the launch check below. If Docker reports insufficient CPUs or memory, choose limits within the local engine budget, for example `export CCBOX_CPUS=1 CCBOX_MEMORY=2g`.
 
 ### Optional clients
 
@@ -48,7 +48,7 @@ CCBOX_IMAGE=ccbox:local-cursor "$CCBOX" build -- \
   --build-arg "CURSOR_INSTALLER_SHA256=${CURSOR_HASH:?supply the reviewed installer digest}"
 ```
 
-Set `CCBOX_IMAGE` to the chosen tag before inspecting it or starting a client. Empty, implicit or malformed installer arguments are rejected by the launcher. A supplied installer must match the SHA-256 before execution. The build also checks Antigravity 1.5.30 or Cursor 2026.12.10-bbb5732, respectively. The version check happens after execution. A script checksum cannot authenticate a mutable payload. If a check fails, review the relevant source and version or omit that argument. Do not disable verification. Record dependency notices and independently validate the complete image before any wider use.
+Inspect the chosen tag and pin its reviewed full ID for launches as below. Empty, implicit or malformed installer arguments are rejected by the launcher. A supplied installer must match the SHA-256 before execution. The build also checks Antigravity 1.5.30 or Cursor 2026.12.10-bbb5732, respectively. The version check happens after execution. A script checksum cannot authenticate a mutable payload. If a check fails, review the relevant source and version or omit that argument. Do not disable verification. Record dependency notices and independently validate the complete image before any wider use.
 
 ## Test without signing in
 
@@ -109,7 +109,7 @@ For another reviewed variant, substitute the corresponding local tag in the comp
 
 ### Select the same image in Orca
 
-First check that `command -v orca` and `command -v docker` resolve to trusted executables in the actual terminal environment. Without the CLI the launcher can start a plain session with no bridge. A desktop process may start with a fresh environment and forget a terminal export. Use one reviewed, owner-controlled launcher for each client. With a supported local Orca integration, use the following small executable file as the profile command. Create it outside projects in a private directory, set its mode to 0700 and replace the capitalized placeholder with only the reviewed ID's 64 lowercase hexadecimal digits. Use the review tag for that build in the comparison. Verify the link points at your reviewed source first. Do not embed credentials.
+First check that `command -v orca` and `command -v docker` resolve to trusted executables in the actual terminal environment. Outside Orca, a plain terminal session can start without the Orca CLI. An interactive client launched with an Orca terminal handle needs the CLI to verify dispatch ownership. If it cannot find the CLI, the launch stops. A desktop process may start with a fresh environment and forget a terminal export. Use one reviewed, owner-controlled launcher for each client. With a supported local Orca integration, use the following small executable file as the profile command. Create it outside projects in a private directory, set its mode to 0700 and replace the capitalized placeholder with only the reviewed ID's 64 lowercase hexadecimal digits. Use the review tag for that build in the comparison. Verify the link points at your reviewed source first. Do not embed credentials.
 
 ```sh
 #!/bin/sh
@@ -121,7 +121,7 @@ exec "$HOME/.local/bin/ccbox" --isolated "$@"
 
 Keep `--isolated` consistent with the login for that project. Set the client arguments separately, for example `--agent codex --` or `--agent claude --`. Do not add remote control, prompts, approval overrides or model defaults for this test. Verify the command in an isolated project with a preview, and check actual nested profile selection, image IDs and role with `orca team me` before granting access. This profile recipe is for local environments that allow an executable plus arguments. Other integrations need independent validation. Avoid creating an alias named after a host tool. The wrapper selects the bridge without changing settings on existing sessions. A plain terminal has no Orca identity. Strict mode disables the bridge.
 
-先用 `command -v orca` 和 `command -v docker` 核实实际启动环境。缺少 Orca CLI 时，普通会话可启动，桥不会接入。Orca 桌面端可能不读终端变量。把上面的脚本放到业务目录之外的个人受保护位置，权限设为 0700。把占位符换成已核实的 64 位小写十六进制值，保留前缀。每个客户端分别选该脚本和对应参数。先在隔离环境核对父级和每个派工的实际镜像与卷。已有会话不会改变。没有核实子进程配置前不要派活。
+After every image switch or rollback, verify the new full ID and change each wrapper's pin separately. Keep the comparison above. An old pin will stop the wrapper when the tag moves. Check for [stale native registrations](image-updates.md#confirm-only-when-needed) before dispatching from a new session.
 
 ## Minimal use
 
@@ -152,6 +152,19 @@ Automatic Remote Control starts off in new profiles. Changing `remoteControlAtSt
 
 ## Upgrade and rollback
 
+### Installed clients
+
+Back up profiles and pause new launches and dispatches. From the host, inspect the original tag and open the picker. Enter activates the selected batch after verification. To review first, use `image build --only claude,codex --candidate-only` with the same tag. Follow [image updates](image-updates.md) for trials, rollback, launcher pins and explicit confirmation for new services, noninteractive runs or managed recovery.
+
+```sh
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" image status --offline
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" update
+```
+
+An image switch leaves running containers, their profiles and the host launcher unchanged. Profile data may change once a client opens it. Keep prior images while services or interrupted sessions depend on them.
+
+### Host launcher and bridge
+
 Keep reviewed immutable versions, the previous image by full ID, a verified rollback record and any live checkouts. Plan a pause in new launches. Allow writers to drain normally. Complete, review or explicitly hand off work under the original authority. Inspect original terminal, mount, process, container, mailbox and worktree evidence separately. A missing registry, changed instance or pending review blocks a switch. Never initialize an empty registry as a workaround.
 
 For a standalone installation with no team integration, retain both versions and test the new one by absolute path against disposable inputs. Once all dependencies are accounted for, an owner can retire only the verified old link and use the fresh installer for the new source. To revert, repeat the checks and restore the original link and verified image choice. Keep configuration and original paths available. Do not overwrite a shared entry or move a live tree.
@@ -160,4 +173,8 @@ For a managed deployment, `python3 -IB tools/release_diagnose.py` is a host-only
 
 ## Remove the entry
 
-Stop new launches and inspect outstanding work first. If only the launcher link is disposable, verify its physical target against your own installation record and remove just that link. Leave profiles, worktrees, rollback files and active processes intact. `CCBOX_DRYRUN=1 "$CCBOX" uninstall` previews broader Docker actions. An actual `uninstall` can force-remove all labeled containers, the selected image and the network and can separately delete login volumes. Avoid it on a shared engine. Handle logout, backups and profile retirement as separate owner decisions. See [security guidance](../SECURITY.md).
+Stop new launches and inspect outstanding work first. To retire only the launcher link, verify its physical target against your installation record and remove just that link. Leave profiles, worktrees, rollback files and active processes intact.
+
+`CCBOX_DRYRUN=1 CCBOX_IMAGE=ccbox:local-review "$CCBOX" uninstall` prints planned Docker commands without checking live resources. Avoid uninstall on a shared engine or as an update step. It **never stops containers**. Any labeled ccbox container, including a stopped one, or unresolved recovery reference on any image blocks removal.
+
+After confirmation and successful checks, uninstall removes the selected image reference and attempts to remove the network. It leaves candidate and rollback tags in place. A separate prompt covers **all labeled profile volumes** on that engine. The dependency checks run again before volume deletion. Decline unless the owner has verified every volume, backup and logout decision. See [security guidance](../SECURITY.md).

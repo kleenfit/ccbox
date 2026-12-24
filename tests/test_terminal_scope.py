@@ -41,11 +41,15 @@ class Bridge(reuse.ReuseLab):
 
 
 class Boundaries(unittest.TestCase):
-    setUp = fixture.OrgStop.setUp
     begin = fixture.OrgStop.begin
     issue = fixture.OrgStop.issue
     receipt = fixture.OrgStop.receipt
     finish = fixture.OrgStop.finish
+
+    def setUp(self):
+        fixture.OrgStop.setUp(self)
+        # Real verify() binds the host to the authenticated caller's project.
+        self.host.project = self.d["project"]
 
     def shell(self, **changes):
         row = dict(handle="term_shell", executionHostId="local", worktreeId="tree",

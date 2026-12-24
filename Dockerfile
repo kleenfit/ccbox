@@ -50,7 +50,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # 3) Claude Code。npm 包里带的是原生程序；装在 /usr/local，属于 root，
-#    容器里改不了，也不会自动更新。更新办法：ccbox build（先审查构建参数）。
+#    容器里改不了，也不会自动更新。按需更新用 ccbox image build --only claude。
 ARG CLAUDE_CODE_VERSION=2.1.346
 ARG CC_CACHEBUST=0
 RUN npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
@@ -59,7 +59,7 @@ RUN npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE
  && rm -rf /tmp/cc-check
 
 # 3b) Codex CLI（ccbox --agent codex）。npm 包里带的同样是原生程序，同样装在 /usr/local、属于 root。
-#     放在 CC_CACHEBUST 后面，所以 ccbox build 每次也会把它安装指定版本。
+#     放在 CC_CACHEBUST 后面，只影响新镜像的完整构建。仅更新 Codex 用 ccbox image build --only codex。
 #     ccbox.agents 标签写明镜像里装了哪些 agent；ccbox 靠它判断旧镜像要不要重建。
 ARG CODEX_VERSION=0.177.4
 RUN npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" \
@@ -70,7 +70,7 @@ RUN npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" \
 
 # 3c) Antigravity CLI（ccbox --agent agy）。用 Google 自己的安装脚本：它按架构下载原生程序并核对 SHA-512，
 #     默认装到 ~/.local/bin/agy。这里让它装进一个临时的家目录，再把程序挪到 /usr/local/bin、属于 root：
-#     容器里的 dev 改不了它，它也没法自己更新（另有 AGY_CLI_DISABLE_AUTO_UPDATE，见下面的 ENV）；更新靠 ccbox build。
+#     容器里的 dev 改不了它，它也没法自己更新（另有 AGY_CLI_DISABLE_AUTO_UPDATE，见下面的 ENV）；单独更新用 ccbox image build --only agy。
 #     放在几个 agent 的最后：它失败时（比如下载地址连不上）前面的层都还在缓存里，再 build 一次很快。
 ARG AGY_INSTALLER_SHA256
 ARG AGY_VERSION=1.5.30

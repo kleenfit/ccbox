@@ -25,13 +25,17 @@ class Native(unittest.TestCase):
         self.stub(patch.dict(os.environ, dict(HOME=str(self.home), PATH="/usr/bin:/bin",
                         TMPDIR=str(self.home), CCBOX_ORCA_BIN="/usr/bin/false",
                         CCBOX_ORCA_DOCKER="/usr/bin/false"), clear=True))
+        self.setup_observation(str(self.home))
+
+    def setup_observation(self, private):
+        """Synthetic native responses, shared with read-only in-memory cases."""
         h = self.host = Fixture()
         self.s = h.team
         self.s.update(db.initial())
         self.d = h.add("D", "director")
         self.w = h.add("W", "worker", "D")
         for n, r in enumerate((self.d, self.w), 1):
-            r.update(root=str(db.ROOT), pid=99999999, priv=str(self.home), mode="run", agent="codex",
+            r.update(root=str(db.ROOT), pid=99999999, priv=private, mode="run", agent="codex",
                      recovery=dict(source="container", engine="engine"), cid=str(n)*64)
             h.containers[r["term"]] = r["cid"]
         self.info = h.workers["dW"]

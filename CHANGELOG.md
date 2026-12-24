@@ -1,5 +1,13 @@
 # Change history
 
+## Unreleased
+
+- Added the `ccbox update` picker and repeatable `image build --only claude,codex` or `--all` batches for installed clients. Interactive builds activate after verification. Redirected builds and `--candidate-only` stage for review. [Try, select or roll back a batch](docs/image-updates.md) without typing a digest.
+- Current interactive launches and verified native or independent dispatches no longer need per-volume confirmation. They create no confirmation proof. New services, noninteractive runs and managed recovery still check affected profiles. Switches leave existing containers and profiles in place. Update pinned launchers separately.
+- Recovery checks the original image and distinguishes the running client version from the version that created the session history. Full builds require a free tag. [Uninstall](docs/operations.md#remove-the-entry) refuses to proceed while ccbox containers or recovery dependencies remain.
+- The host owner can [verify an automatic native release after manager loss](docs/team.md#automatic-release-after-manager-loss) for one worker with proven delivery and exit. The check never stops or reassigns staff.
+- Added offline coverage for batch integrity, launch and recovery checks, interrupted switches and release evidence after both departure orders.
+
 ## v0.1.2
 
 - The staff page and numbered commands use registered agents. Bulk revocation still checks privileged shells. Unknown identities stay read-only.

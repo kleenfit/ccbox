@@ -1,6 +1,7 @@
 """Owner TTY. All authority and compare-and-swap checks live in the host."""
 from contextlib import contextmanager
 import os
+import re
 import select
 import signal
 import sys
@@ -9,7 +10,7 @@ import time
 import tty
 import unicodedata
 
-from lead_text import message as translate, preference
+from lead_text import IMAGE_COMMAND, IMAGE_ID, IMAGE_REASON, message as translate, preference
 
 
 ROLES = {"worker": "Worker", "leader": "Leader", "director": "Director", "od": "O_Director"}
@@ -98,6 +99,7 @@ class Page:
 class Recovery(Page):
     """On-demand snapshot. Never recover by position, directory or latest history."""
     MODES = {"resume": "精确续接", "reconnect": "重连原实例", "blocked": "不可恢复"}
+    IMAGE_BLOCKED = ("镜像不符", "镜像未核实")
 
     def __init__(self, load, recover, language):
         self.language = language
@@ -119,8 +121,9 @@ class Recovery(Page):
             self.selected = None
 
     def mode(self, row):
-        action = row["action"]
-        if not self.recover or action not in self.MODES or (action == "resume" and not row["sessionId"]):
+        action = row.get("action")
+        if (not self.recover or not isinstance(action, str) or action not in self.MODES
+                or row.get("status") in self.IMAGE_BLOCKED or (action == "resume" and not row.get("sessionId"))):
             return "blocked"
         return action
 
@@ -162,10 +165,43 @@ class Recovery(Page):
             return self.notice(self.recover(sid, self.version))
         return ""
 
+    def image_details(self, row, width):
+        """Display host evidence verbatim or point to the full inventory. Never run it."""
+        image, command = row.get("image"), row.get("recoveryCommand")
+        blocked = row.get("status") in self.IMAGE_BLOCKED
+        if not (image or command or blocked or row.get("historyVersion")):
+            return []
+        lines = []
+        versions = []
+        for label, value in ((self.t("Client", "客户端"), row.get("version")),
+                             (self.t("History", "历史"), row.get("historyVersion"))):
+            if isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}(?:[-+][0-9A-Za-z.-]{1,32})?", value):
+                versions.append(label + " " + value)
+        note = "  ".join(versions)
+        if note and sum(map(cells, note)) <= width:
+            lines.append(note)
+        match = IMAGE_COMMAND.fullmatch(command) if isinstance(command, str) else None
+        # The UI never requests a one-off Codex override.
+        if (match and match.groups() == (image, row["id"], None) and len(command) <= width
+                and row.get("sessionId")
+                and ((blocked and row.get("action") == "blocked") or self.mode(row) == "resume")):
+            lines.append(command)
+            return lines
+        if isinstance(image, str) and IMAGE_ID.fullmatch(image):
+            label = self.t("Image  ", "镜像  ") + image
+            if sum(map(cells, label)) <= width:
+                lines.append(label)
+                if not (command or blocked):
+                    return lines
+        if image or command or blocked or (note and not lines):
+            lines.append(self.t("Image details  ", "镜像详情  ") + "ccbox lead recovery --all")
+        return lines
+
     def draw(self, line, width, height, message):
         ids = list(self.rows)
         i = ids.index(self.selected) if self.selected else 0
-        capacity = max(1, height - 11)
+        details = self.image_details(self.rows[self.selected], width) if self.selected else []
+        capacity = max(1, height - 11 - len(details))
         start = max(0, min(i - capacity // 2, len(ids) - capacity))
         count = self.t("Recheck", "待复核") if self.stale else self.t(str(len(ids)), f"{len(ids)} 条")
         line(self.t(f"ccbox lead  Recovery {count}   X Staff", f"ccbox lead  异常会话 {count}   X 返回当前员工"))
@@ -180,10 +216,15 @@ class Recovery(Page):
             row = self.rows[self.selected]
             role = ROLES.get(row["role"], self.t("Unknown", "未知"))
             line(self.t("SID   ", "记录  ") + clean(self.selected))
-            line(self.t("Session  ", "原会话  ") + clean(row["sessionId"] or self.t("Unverified", "未核实")))
+            line(self.t("Session  ", "原会话  ") + clean(row.get("sessionId") or self.t("Unverified", "未核实")))
             line(self.t("Path  ", "目录  ") + clip(clean(row["project"]), width-6, True))
             line(self.t("Prior role  ", "原职级  ") + role + self.t("   State  ", "   状态  ") + self.notice(row["status"]))
-            line(self.t("Why  ", "原因  ") + self.notice(row["reason"]))
+            reason = self.t("Why  ", "原因  ") + self.notice(row["reason"])
+            if row["reason"] == IMAGE_REASON and sum(map(cells, reason)) > width:
+                reason = self.t("Check image and volume first. One use only", "先核对原镜像与配置卷兼容性，仅本次使用")
+            line(reason)
+            for detail in details:
+                line(detail)
         elif ids:
             line(self.t("Record changed. Use ↑ ↓ to select again", "原记录已变化，请用 ↑ ↓ 重新选择"))
         else:
@@ -192,6 +233,8 @@ class Recovery(Page):
             mode = self.mode_label(row)
             line(self.t(f"{mode} selected? Y yes  Esc cancel", f"仅对选中会话{mode}？ Y 确认  Esc 取消"))
         elif message:
+            if "sha256:" in message and sum(map(cells, message)) > width:
+                message = self.t("Check image  ", "请核对镜像  ") + "ccbox lead recovery --all"
             line(message)
         return [self.t("↑↓ select one  Enter check  R refresh", "↑↓ 选择单个会话  Enter 核对  R 刷新"), self.t("X Staff  Q quit", "X 返回当前员工  Q 退出")]
 

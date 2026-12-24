@@ -15,7 +15,7 @@ import org_policy as policy
 import model_choices as models
 from org_state import ROOT, Local, identity, public, record, store, verify, commit
 from worktree_host import Host, decode, directory, read, require, save, selector, token
-from worktree_dispatch import (LABELS, docker, idle, containers, registry, overlaps,
+from worktree_dispatch import (LABELS, docker, idle, containers, image_preflight, registry, overlaps,
                                checkout_identity, check_previous)
 
 
@@ -177,6 +177,19 @@ def launch(s, row, key, place, agent, args, role, separate, isolation, requests,
     # Both flows use the same private ticket and actual Docker gate. Only
     # a current verified delegator may confer grants or management rights.
     tree = place.target
+    pinned = None
+    try:
+        if delegation:
+            pinned = image_preflight(agent, tree["path"] if separate else None, dispatch=True)
+        else:
+            # Owner recovery checked the original image and volume before
+            # setting its claim. No other caller may skip that step.
+            prior = row.get("recovery") or {}
+            require(prior.get("claim") == key and prior.get("image")
+                    and place.env.get("CCBOX_IMAGE") == prior["image"], "恢复镜像未核实")
+    except BaseException:
+        os.close(place.lock)
+        raise
     actor = row["id"]
     uid = str(uuid.uuid4())
     path = store() / (uid + ".json")
@@ -205,6 +218,10 @@ def launch(s, row, key, place, agent, args, role, separate, isolation, requests,
         else:
             host = place
         env = {k:host.env[k] for k in names if k in host.env}
+        if delegation:
+            env["CCBOX_TEAM_DISPATCH"] = "1"
+        if pinned:
+            env["CCBOX_IMAGE"] = pinned
         save(path, dict(id=uid, agent=agent, args=args, requested=requests,
                         codexIsolation=isolation, selection=selection,
                         term=handle, root=str(ROOT), tree=tree, common=str(place.common),

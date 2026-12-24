@@ -220,6 +220,7 @@ orca_bridge() {   # $1 = run / shell。往 ARGS 里加挂载，并在后台启�
   # 留在前台进程组里就可能被当成那个 shell。disown：它的结束不归这个脚本管，也不要任何提示。
   if [ "$TTY" = -it ]; then interactive="$1"; fi
   set -m 2>/dev/null || true
+  CCBOX_ORCA_FOREGROUND="${orca_foreground:-}" \
   CCBOX_JOIN_GATE="$registration" CCBOX_TEAM_MANUAL="$MANUAL" CCBOX_TEAM_ISOLATED="$ISOLATED" \
   CCBOX_ORCA_COMMON="${GIT_COMMON:-}" CCBOX_ORCA_BIN="$bin" CCBOX_ORCA_LOG="$logdir/bridge.log" CCBOX_ORCA_LEAD_AGENTS="$ORCA_LEAD_AGENTS" \
     "$bridge" "$ORCA_PRIV" "$PROJ" "$note" "$interactive" </dev/null >/dev/null 2>&1 &

@@ -13,7 +13,7 @@ import uuid
 from grant_binding import bind, pending
 from grant_launch import SOCKET, claim_path, receive, send
 from grant_paths import BIND, check_project, merge, plan
-from worktree_dispatch import INSPECT, check_tasks, docker, options, start
+from worktree_dispatch import INSPECT, check_tasks, docker, image_preflight, options, start
 from worktree_host import Refused, decode, read, require, save, token
 
 
@@ -401,6 +401,7 @@ def delegate(host, value, timeout, count, *args):
     run = check_tasks(host, opts)
     if run:
         opts["--run"] = run
+    image_preflight(opts["--agent"], host.project if mode == "current" else None, native=True)
     grant = Grant(host, requests, selection) if selection else Grant(host, requests)
     if mode == "current":
         check_project(grant.plan, host.project)

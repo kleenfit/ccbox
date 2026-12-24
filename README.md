@@ -1,6 +1,6 @@
 # ccbox
 
-[中文入门](README.zh-CN.md) · [Try it offline](#try-it-offline) · [Connect to Orca](#connect-to-orca) · [Harbor Atlas example](#harbor-atlas-example) · [Host operations](docs/operations.md)
+[中文入门](README.zh-CN.md) · [Try it offline](#try-it-offline) · [Update clients](#update-clients) · [Connect to Orca](#connect-to-orca) · [Harbor Atlas example](#harbor-atlas-example) · [Host operations](docs/operations.md)
 
 Run a coding agent in a Docker container on your Mac. Start in a project directory and choose which other folders the agent can read or write. The default build installs Claude Code and Codex CLI. Antigravity and Cursor are optional.
 
@@ -50,7 +50,7 @@ Look for the new directory, one Codex profile and `ccbox:local-review`. No host 
 
 | Use | Platform and prerequisites | What it covers |
 | --- | --- | --- |
-| Portable subset | POSIX, Bash at `/bin/bash` and Python 3.11+ | Syntax and six offline suites using synthetic data |
+| Portable subset | POSIX, Bash at `/bin/bash` and Python 3.11+ | Syntax and thirteen offline suites using synthetic data |
 | Host installer, launcher and full checks | macOS, Bash 3.2+, Command Line Tools with `/usr/bin/git` and `/usr/bin/python3` 3.9+, separate Python 3.11+, sandbox-exec, lsof and mount | Protected local account, Git worktrees, mock clients and bridge, loopback lifecycle checks |
 | Real clients | macOS on Apple silicon, Docker Desktop with Linux containers, BuildKit, shared project paths and authorized vendor accounts | Claude and Codex by default, two optional clients with individual trust checks. |
 | Optional teams | Local Orca with compatible CLI, terminal integration and native orchestration | Role and dispatch controls. No remote runtime or direct socket passthrough |
@@ -68,7 +68,7 @@ export CCBOX="$(pwd -P)/ccbox" CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review
 docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
 ```
 
-Check for `claude codex` and record the full image ID. Set `REVIEWED_IMAGE` in the same shell, as in `REVIEWED_IMAGE='sha256:…'`, replacing the ellipsis with all 64 verified hex digits. The next block compares the tag with your record and selects the image by ID. Stop if you see no preview or if the ID, project, mounts or limits differ from what you expect.
+Check for `claude codex` and record the full image ID. Copy the independently verified ID into `REVIEWED_IMAGE` in the same shell, including `sha256:` and all 64 lowercase hex digits. The next block compares the tag with your record and selects the image by ID. Stop if you see no preview or if the ID, project, mounts or limits differ from what you expect.
 
 ```sh
 export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" &&
@@ -128,6 +128,28 @@ Continue only after checking the preview. To sign in and launch, pick **one row*
 
 New Claude profiles start with `remoteControlAtStartup: false`. Normal launches and native assignments do not request Remote Control. Existing settings take precedence, including an earlier opt-in. The user can still choose `/rc`, `/remote-control`, an explicit `"$CCBOX" serve --isolated --agent claude`, or automatic connection in their own profile. Check client and account support. Remote access can expose work and actions. The default approval mode remains `bypassPermissions`. Review [trust, mounts and approval settings](docs/operations.md#claude-approval-and-remote-control) before continuing.
 
+## Update clients
+
+On the host, pause new launches and dispatches. Back up profiles before a newer client can open them. Use the original management tag for these commands, even if your shell pins launches to a full ID. Check the inventory, then open the `ccbox update` picker.
+
+```sh
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" image status --offline
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" update
+```
+
+Available upgrades start selected. Move with ↑/↓, toggle with Space, select all or clear with A, and cancel with Esc. **Enter builds or reuses a verified candidate and activates the whole selection.** R offers rollback when available.
+
+For repeat updates, choose one of these alternatives. Each batch starts from the current image. Only installed clients are eligible.
+
+```sh
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" image build --only claude,codex
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" image build --all
+```
+
+Interactive builds activate automatically. Add `--candidate-only` to stage for review. Redirecting stdin or stdout also stages only. Use `image try --agent codex` for a temporary profile, `image use` to select a candidate or `image rollback` to undo the last switch, with the same tag prefix. No digest entry is needed.
+
+**After each switch or rollback**, verify the new full ID against the tag and update `REVIEWED_IMAGE`, the exported launch ID and each pinned Orca wrapper separately. Existing containers keep their image and profile. Rollback cannot undo profile migrations. Current interactive launches and verified native or independent dispatches need no per-volume confirmation and create no confirmation proof. See [image updates](docs/image-updates.md) for profile checks, services, unattended runs and recovery.
+
 ## Connect to Orca
 
 1. **On the Mac**, check that the local Orca integration supports interactive terminals and native orchestration. Verify `command -v orca` and `command -v docker` in that environment. Use the [per-client launcher](docs/operations.md#select-the-same-image-in-orca) with `CCBOX_ORCA=1` and the same reviewed image. Set arguments such as `--agent claude --` and `--agent codex --` separately. Desktop launches may ignore terminal exports.
@@ -147,6 +169,8 @@ The [staff page](docs/team-controls.md) lists registered ccbox agents only. An e
 Use numbers from `ccbox lead </dev/null` for numbered commands. The interactive tree has its own numbering. Running `ccbox lead --off` without a number also revokes management roles held by registered shells. If revocation is incomplete, check `ccbox lead list` before proceeding.
 
 Open the terminal in the intended Orca worktree. An ordinary subdirectory is allowed. Changing into a different checkout with `cd` blocks a bridge-enabled launch or resume before Docker starts. For managed Claude resumes, prefer `ccbox --resume <UUID>`. Check the original terminal before using the interactive picker or `--continue` because the selected ID is unknown in advance.
+
+If a manager is lost after a native worker delivered and Orca already released it, the owner can [check that worker’s release](docs/team.md#missing-receipts) on the host. This records verified exit evidence without stopping or reassigning anyone.
 
 ## Harbor Atlas example
 

@@ -8,7 +8,15 @@
 #   ccbox serve          后台常驻，用 Claude App 的 Remote Control 连接
 #
 # 子命令
-#   build        构建镜像；以后也用它更新 Claude Code
+#   update                      勾选客户端，回车更新并启用，手动启动和自动派工无需逐卷确认。R 回退
+#   build        全新安装，已有镜像请使用 image 子命令
+#   image status [--offline]    查看客户端、镜像依赖和恢复、非交互或后台启动的待确认卷
+#   image build --only AGENT[,AGENT...]  交互终端更新并启用，例如 --only claude,codex,agy
+#   image build --all           更新全部已安装客户端。仅构建加 --candidate-only
+#   image try [ID] --agent AGENT  用临时卷试用候选
+#   image use [ID]              选用已有候选，不必输入镜像 ID
+#   image rollback              回退到上一次切换前的镜像
+#   image confirm --agent AGENT [--isolated] [--image ID] [--native]   按需确认卷或登记原生启动器
 #   login        在容器里登录 Claude 账号（只需一次）
 #   serve        当前项目的后台服务；attach 回到它的界面，logs 看日志，
 #                stop 停掉（stop --all 停掉全部）
@@ -96,6 +104,17 @@ load_module lib/project.sh
 load_module lib/git.sh
 load_module lib/docker.sh
 load_module lib/commands.sh
+
+# Keep the new namespace separate from agent arguments (including ccbox -- image).
+if [ "${1:-}" = update ]; then
+  cmd_image "$@"
+  exit $?
+fi
+if [ "${1:-}" = image ]; then
+  shift
+  cmd_image "$@"
+  exit $?
+fi
 
 # ---- 解析参数
 SUB=""

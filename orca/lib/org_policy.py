@@ -11,6 +11,7 @@ import uuid
 
 ROLES = ("worker", "leader", "director", "od")
 ORPHANED = "原上级下线，原生派发待交接"
+OFFLINE_READER = "旧 Run 读者已离线，请 Owner 复核接任"
 
 
 def _require(ok, reason="无权管理该会话"):
@@ -373,7 +374,7 @@ def depart(state, target, status, actor=None):
                                previousEpoch=row["epoch"],
                                endedAt=time.time(), handoff=bool(row.get("pending")))
     if row.get("reader"):
-        row["mailPending"] = "旧 Run 读者已离线，请 Owner 复核接任"
+        row["mailPending"] = OFFLINE_READER
     row.update(status=status, manager=None, epoch=_id(), pending=None)
     row.pop("pendingBy", None)
     _record_role(state, actor, "已关闭" if status == "closed" else "失联", row, before)

@@ -36,7 +36,7 @@ ensure_ready() {   # 确认镜像、网络、配置卷都在
         case "$AGENT" in
           agy) die "镜像未包含 agy。独立核验安装器后，构建时传 --build-arg AGY_INSTALLER_SHA256=已审核摘要。见 docs/operations.md" ;;
           cursor) die "镜像未包含 cursor。独立核验安装器后，构建时传 --build-arg CURSOR_INSTALLER_SHA256=已审核摘要。见 docs/operations.md" ;;
-          *) die "镜像 ${IMAGE} 里还没有 ${AGENT}，先运行：ccbox build" ;;
+          *) die "镜像 ${IMAGE} 里还没有 ${AGENT}，请另选空闲标签完整构建（见 docs/image-updates.md）" ;;
         esac ;;
     esac
   fi

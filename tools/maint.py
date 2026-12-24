@@ -22,7 +22,10 @@ MAIN = SOURCE
 TESTS = MAIN / ".testing"
 DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 PORTABLE = ("test_native_public.py", "test_org_policy.py", "test_org_mail.py",
-            "test_org_review.py", "test_org_handover.py", "test_recovery.py")
+            "test_org_review.py", "test_org_handover.py", "test_recovery.py",
+            "test_image_sources.py", "test_image_probe.py", "test_image_update.py",
+            "test_recovery_updates.py", "test_recovery_image_ui.py", "test_image_dispatch.py",
+            "test_image_layers.py")
 
 
 def require(condition, message):

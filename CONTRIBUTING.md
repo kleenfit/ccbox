@@ -11,7 +11,7 @@ python3 -IB tools/maint.py portable
 python3 -IB tools/maint.py history
 ```
 
-The first command checks syntax and runs the portable subset for observation consistency, roles, mail, review, handover and recovery. The second reads the local history or reports that the archive has none. On macOS, add the full suite.
+The first command checks syntax and runs the portable subset for observation consistency, roles, mail, review, handover, recovery, image batches and dispatch checks. The second reads the local history or reports that the archive has none. On macOS, add the full suite.
 
 ```sh
 ./ccbox --help
@@ -63,8 +63,19 @@ Only the current runner may retire its own test allocation. Files under `.testin
 
 Use small commits and document behavior changes. Include the failing case and a successful next step. Run `git diff --check` in a Git checkout. Verify that scripts retain executable bits. Inspect all public commits for personal data, embedded links, unreviewed assets, hidden configuration, credentials, copied command output and service identifiers. Retain existing notices and document dependency changes. Do not include images, caches, raw telemetry, profile volumes or test workspaces. Keep the default CI read-only and do not test untrusted patches on a host with a production engine.
 
+## Image and recovery changes
+
+Use synthetic release metadata, archives, Docker replies, terminals and registry records. Keep all checks offline. See [image updates](docs/image-updates.md) for the user-facing behavior.
+
+- In `test_image_update.py`, check picker cancellation, repeated batches, exact candidate reuse, interactive activation, redirected I/O, interrupted switches, rollback and uninstall with outstanding dependencies. Verify a failed batch leaves the active tag intact.
+- In `test_image_sources.py`, `test_image_layers.py` and `test_image_probe.py`, reject ambiguous releases, missing checksums, cross-client writes and changes to untouched clients. Preserve explicit installer opt-ins for full builds.
+- In `test_image_dispatch.py` and `test_image_update.py`, cover manual terminals, late assignments, native and independent starts, replaced volumes and stale launcher registrations. Verify ordinary launches and dispatches cannot confirm a profile. Check the next allowed launch.
+- In `test_recovery_updates.py` and `test_recovery_image_ui.py`, distinguish the running client from the version that created the history. Recheck the original image and volume before issuing a recovery ticket.
+
 ## Native changes
 
 Follow [the agent instructions](AGENTS.md) and [the authority matrix](docs/native-review.md). Check all paths, including the explicit OD interface. Review permissions and receipts separately for read, consume, send, wake, interrupt, approve, deny, dispatch, close and release. Include a negative test and the next allowed action.
+
+For automatic release after manager loss, use `test_org_orphan_release.py` and `test_org_release_check.py` in the macOS suite. Cover both departure orders, a single reader detachment, transfer, changed delivery, retained resources, sibling isolation and replay. Verify that only the host owner can record the named worker's proven release. Check for no native writes, no reassignment and no invented receipt. Keep pending stop requests on their own reconciliation path.
 
 An optional, local Node.js inventory comparison detects aliases and flags without executing a vendor program. The CI-compatible tests check data and permissions offline. A version match cannot prove runtime semantics. A separate operator controls any native integration test. The historical CLI fixture preserves its original prompts solely for compatibility comparison. Only the four reviewed consent lines may differ, with the complete launch argument vectors still compared.

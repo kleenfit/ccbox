@@ -7,6 +7,14 @@ import stat
 from worktree_host import Refused, read, save
 
 
+# Only a complete image ID and host SID may appear in a copyable command.
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+IMAGE_COMMAND = re.compile(r"CCBOX_IMAGE=(" + IMAGE_ID.pattern + r") ccbox lead recover ([0-9a-f]{32})"
+                           r"(?: --codex-isolation (on|off))?")
+IMAGE_REASON = "请核对原镜像和配置卷，确认兼容后仅为本次恢复指定原镜像"
+IMAGE_ERRORS = ("恢复镜像与原记录不一致", "恢复镜像未核实")
+
+
 def preference(*, write=None):
     import org_state as db
     try:
@@ -70,6 +78,10 @@ _MESSAGES = {
     "指令未决": "Pending", "正在结算": "Settling", "需重新授权": "New grant",
     "正在重连": "Connecting", "退出未明": "Check exit", "仅手工核实": "Manual",
     "选型未核实": "Check model", "需人工核实": "Manual", "缺少证据": "Unverified",
+    "镜像不符": "Wrong image", "镜像未核实": "Check image",
+    "恢复镜像与原记录不一致": "Recovery image differs from the original",
+    "恢复镜像未核实": "Recovery image unverified",
+    IMAGE_REASON: "Check image and volume compatibility. Use the original image for this recovery only",
     "异常退出": "Interrupted", "待核实": "Unverified", "未知": "Unknown",
     "已主动关闭或已结清": "Already closed or settled",
     "已由 Owner 确认新会话交接": "Owner confirmed the handover",
@@ -182,6 +194,16 @@ _MESSAGES = {
 
 def message(value, language):
     text = str(value)
+    if text == "镜像未核实，" + IMAGE_REASON:
+        return text if language == "zh-CN" else "Image unverified. " + _MESSAGES[IMAGE_REASON]
+    if text.startswith(IMAGE_ERRORS):
+        issue, _, rest = text.partition("。")
+        reason, _, command = rest.partition("。")
+        if (issue in IMAGE_ERRORS and reason == IMAGE_REASON
+                and (IMAGE_COMMAND.fullmatch(command) or IMAGE_ID.fullmatch(command))):
+            return text if language == "zh-CN" else f"{_MESSAGES[issue]}. {_MESSAGES[reason]}. {command}"
+        if text not in IMAGE_ERRORS:
+            return ("请核对镜像  " if language == "zh-CN" else "Check image  ") + "ccbox lead recovery --all"
     if text.startswith("Terminal ") and "\n终端 " in text:
         return text.split("\n", 1)[int(language == "zh-CN")]
     if language == "zh-CN" or text.isascii():

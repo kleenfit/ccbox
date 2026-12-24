@@ -487,7 +487,6 @@ def _validate_receipt(p,result,supplement=False):
 def _lost_request(s, actor, target, host, p):
     """Attest one issued request, never grant control across a change of epoch."""
     import org_closeout
-    import org_mail
     import org_policy
     import org_state
     pin = p.get("appointment") or {}
@@ -537,23 +536,31 @@ def _lost_request(s, actor, target, host, p):
         worker, parent = events
         require(ended(worker, target, pin["worker"], p["epoch"]), PENDING)
     require(ended(parent, actor, pin["manager"], p["actorEpoch"]), PENDING)
-    run = host.call("orchestration", "run-show", "--id", token(p["binding"]["run"]), "--full")["run"]
+    return _departed_generation(actor, host, p["binding"]["run"], p["actorEpoch"])
+
+
+def _departed_generation(actor, host, run_id, epoch, *, require_exit=False):
+    """Read the original Run by ID. Do not impersonate the departed coordinator."""
+    import org_mail
+    run = host.call("orchestration", "run-show", "--id", token(run_id), "--full")["run"]
     reader = actor["reader"]
-    require(run["id"] == p["binding"]["run"] and run["legacy"] == 0
+    require(run["id"] == run_id and run["legacy"] == 0
             and type(run["consumer_generation"]) is int and type(reader["generation"]) is int
-            and reader == org_mail.proof(dict(actor, epoch=p["actorEpoch"]),
+            and reader == org_mail.proof(dict(actor, epoch=epoch),
                                          dict(run, consumer_generation=reader["generation"])), PENDING)
-    if run["coordinator_handle"] is None:
-        # Same one-step detachment as org_mail.transfer, plus positive proof
-        # that the original manager's PTY and container have exited.
-        import org_resources
-        require(run["consumer_generation"] == reader["generation"] + 1
-                and org_resources._terminal(host, actor)["state"] == "exited"
-                and not cid_for(host, actor["term"])
-                and org_resources._container(host, actor)["state"] == "absent", PENDING)
+    detached = run["coordinator_handle"] is None
+    if detached:
+        require(run["consumer_generation"] == reader["generation"] + 1, PENDING)
     else:
         require(run["coordinator_handle"] == actor["term"]
                 and run["consumer_generation"] == reader["generation"], "原 Run 已转交或读者代数已变")
+    if detached or require_exit:
+        # Same one-step detachment as org_mail.transfer, plus positive proof
+        # that the original manager's PTY and container have exited.
+        import org_resources
+        require(org_resources._terminal(host, actor)["state"] == "exited"
+                and not cid_for(host, actor["term"])
+                and org_resources._container(host, actor)["state"] == "absent", PENDING)
     return run["consumer_generation"]
 
 
@@ -746,11 +753,18 @@ def _gone(host, target, info, *, stopped_only=False):
     require(org_resources._container(host,target)["state"]=="absent","原引擎完整容器仍在或证据不足")
 
 
-def _observed(s, actor, target):
+def _observed(s, actor, target, departed_epoch=None):
     """Reconstruct authority from the original appointment, never from the sidebar."""
-    host = verify(actor, True)
     c = target["custody"]
-    authorize(s, actor, host, c["run"])
+    if departed_epoch is None:
+        host = verify(actor, True)
+        authorize(s, actor, host, c["run"])
+        generation = actor["reader"]["generation"]
+    else:
+        import org_state as db
+        require(db.bridge_gone(actor) and db.bridge_gone(target), "原主管或员工的桥仍可能在线")
+        host = Local(actor["runtime"], actor["project"])
+        generation = _departed_generation(actor, host, c["run"], departed_epoch, require_exit=True)
     info = _show(host, c["dispatch"])
     b = _binding(info)
     require(host.runtime == actor["runtime"] == target["runtime"] == b["runtime"]
@@ -766,17 +780,28 @@ def _observed(s, actor, target):
     require(not _kept(info), "保留终端不能按自动释放结清")
     _effects(host, info, b)
     require(not _descendants(host, b["dispatch"], expected=b), SCOPE)
-    rows = org_review.tasks(host, actor, b["run"])
+    rows = org_review.tasks(host, actor if departed_epoch is None else None, b["run"])
     task = rows.get(b["task"])
     require(task and task.get("dispatch_id") in (None, b["dispatch"]), "任务已重开或换派发")
     pin = org_review.closeout_pin(s, b)
-    org_review.check_closeout(actor, b, rows, pin, actor["epoch"])
+    epoch = actor["epoch"] if departed_epoch is None else departed_epoch
+    org_review.check_closeout(actor, b, rows, pin, epoch)
     if pin is None:
-        pin = dict(runId=b["run"], managerEpoch=actor["epoch"], generation=c["generation"], returned={})
-    message = org_review.delivery(s, actor, host, pin, task, b["dispatch"])
-    latest(host, actor, b)
+        pin = dict(runId=b["run"], managerEpoch=epoch, generation=c["generation"], returned={})
+    if departed_epoch is None:
+        message = org_review.delivery(s, actor, host, pin, task, b["dispatch"])
+        latest(host, actor, b)
+    else:
+        # The original appointment is proved by the lost pair's departure records.
+        # Do not call the live review path or clear the pending mailbox.
+        require(latest(host, actor, b)["status"] == task["status"] == "completed",
+                "原任务或派发状态已变化")
+        if any(task.get(key) is not None for key in ("created_by_terminal_handle",
+                "created_by_process_incarnation", "created_by_run_generation")):
+            org_review.owned(task, actor, c["generation"])
+        message = org_review._report(pin, task, b["dispatch"], b["term"])
     _gone(host, target, info)
-    return b, message
+    return b, message, generation, org_review._digest(task["result"])
 
 
 def settlement(s, sid):
@@ -805,8 +830,6 @@ def settlement(s, sid):
     actor = s["sessions"][target["creator"]]
     dep, rec = target.get("departure") or {}, target.get("recovery") or {}
     require(actor["id"] == target["creator"] and actor["root"] == target["root"] == str(db.ROOT)
-            and db.lead(actor) and actor["epoch"] == target["managerEpoch"]
-            and not any(actor.get(k) for k in org_closeout.FENCES)
             and dep.get("epoch") and dep["epoch"] == rec.get("previousEpoch")
             and dep.get("children") == [] and not any(
                 any(p.get("target")==sid for p in fences.plans(r)) or
@@ -815,10 +838,20 @@ def settlement(s, sid):
                  r["runtime"] == target["runtime"] and (r["term"] == target["term"] or
                  (r.get("custody") or {}).get("dispatch") == target["custody"]["dispatch"])))
                 for r in s["sessions"].values()), "原任期、下属、终端或回收请求不明")
-    db.eligible(s, actor)
-    b, message = _observed(s, actor, target)
-    require(_observed(s, actor, target) == (b, message), "复核期间原生身份变化")
-    return s, target, b
+    if actor["status"] == "lost":
+        import org_orphan
+        epoch = org_orphan.appointment(s, actor, target)
+    else:
+        require(db.lead(actor) and actor["epoch"] == target["managerEpoch"]
+                and not any(actor.get(k) for k in org_closeout.FENCES), "原主管任期或冻结状态变化")
+        db.eligible(s, actor)
+        epoch = None
+    proof = _observed(s, actor, target, epoch)
+    require(_observed(s, actor, target, epoch) == proof, "复核期间原生身份、读者或交付变化")
+    # A separate pre-upgrade confirmation must compare the observed delivery
+    # and generation as well as the dispatch. Never persist these private facts.
+    binding = dict(proof[0], observed=proof[1:]) if epoch is not None else proof[0]
+    return s, target, binding
 
 
 def settle(s, sid):
@@ -826,7 +859,9 @@ def settle(s, sid):
     import org_closeout
     checked, target, b = settlement(s, sid)
     org_closeout.record(target, "release-check", False, release="released")
-    scope.forget(checked["sessions"][target["creator"]], b)
+    creator = checked["sessions"][target["creator"]]
+    if creator["status"] == "active":
+        scope.forget(creator, b)
     target["lastCloseout"].update(resource=b["resource"], terminal="exited", container="absent")
     checked["version"] += 1
     commit(checked)

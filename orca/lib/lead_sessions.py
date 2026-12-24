@@ -37,6 +37,18 @@ def _live(item):
                 instance=clean(item["ptyId"]) + ":" + token(item["incarnationId"]))
 
 
+def is_unassigned_terminal(handle):
+    """Only a live local terminal with a complete negative dispatch lookup."""
+    try:
+        runtime, result = _query(handle)
+        tab = _live(result["terminal"])
+        require(tab["term"] == handle and handle.startswith("term_"))
+        # Same runtime-bound, paginated ownership check as bridge registration.
+        return db.Local(runtime, tab["project"]).native(handle) is None
+    except ERRORS as exc:
+        raise ValueError("无法核实 Orca 终端派发归属，请核对原终端和任务") from exc
+
+
 def _in_workspace(root, target):
     """Physical containment stops at the first nested checkout, including a .git file."""
     if root not in (target, *target.parents):

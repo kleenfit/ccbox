@@ -1,4 +1,5 @@
 """Place a supervised worker on a verified checkout, holding Host's repository lock."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,42 @@ INSPECT = ('{{.Id}}|{{.State.Running}}|{{.HostConfig.AutoRemove}}|{{.Config.Tty}
            # Docker can render an absent map entry as "<no value>". Claude omits
            # this label. Suppress only a missing/empty value, never a literal string.
            '{{if index .Config.Labels "ccbox.agent"}}{{index .Config.Labels "ccbox.agent"}}{{end}}')
+
+
+def image_preflight(agent, project=None, reference=None, *, native=False, defer_unknown=False, dispatch=False):
+    """Consult this installation's image journal before reserving a new client."""
+    try:
+        # The lightweight host kit may have no image manager. Only a genuinely
+        # absent journal is optional. Bad permissions or a link must not opt out.
+        try:
+            (Path.home() / ".config/ccbox/image").lstat()
+        except FileNotFoundError:
+            return reference
+        require(isinstance(agent, str) and agent in LABELS, "请指定支持的客户端")
+        lib = Path(__file__).resolve().parents[2] / "lib"
+        file = lib / "image.py"
+        dependency = lib / "image_sources.py"
+        for path in (file, dependency):
+            require(path.resolve(strict=True) == path and path.is_file(), "镜像管理模块异常")
+        loaded = sys.modules.get("image_sources")
+        require(loaded is None or getattr(loaded, "__file__", None) == str(dependency),
+                "镜像管理模块来源不符")
+        spec = importlib.util.spec_from_file_location("_ccbox_image", file)
+        module = importlib.util.module_from_spec(spec)
+        previous = sys.path[:]
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path[:] = previous
+        if native:
+            return module.preflight(agent, project=project, native=True, defer_unknown=defer_unknown)
+        if dispatch:
+            return module.preflight(agent, project=project, reference=reference, dispatch=True)
+        return module.preflight(agent, project=project, reference=reference)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    except (OSError, RuntimeError, ImportError, AttributeError, TypeError, SyntaxError) as exc:
+        raise Refused("无法核实镜像和配置卷，请先核对 image status") from exc
 
 
 def registry(host):
@@ -443,6 +480,8 @@ def start(host, value, timeout, *args, grants=None, selection=None):
     data = registry(host)
     require(not any(overlaps(row["tree"], tree) for row in data["pending"].values()), UNCERTAIN)
     run = check_tasks(host, opts)
+    # idle() may reserve terminal origins. Refuse before even that claim.
+    image_preflight(opts["--agent"], tree["path"], native=True)
     verified = None
     if selection and "--retry-of" in opts:
         import model_start

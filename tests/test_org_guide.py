@@ -222,9 +222,10 @@ class Guide(unittest.TestCase):
     def test_authorized_resume_drops_former_director_job_and_permissions(self):
         db.change(self.s, None, "W", "director")
         old = self.row
-        rec = dict(engine="codex", volume="vol", volumeIdentity="key", image="image",
-                   sessionId="PRIVATE_SESSION")
-        old.update(recovery=dict(rec, claim="claim"), job=dict(state="working"),
+        rec = dict(engine="codex", volume="vol", volumeIdentity="key", image="sha256:" + "a"*64,
+                   sessionId="019ef823-8c70-7a53-9900-ea40f55b7a01", verified=False)
+        old.update(recovery=dict(rec, claim="claim", verified=True, version="1.2.3"),
+                   job=dict(state="working"),
                    instance="orig", tree="tree")
         self.assertIn("team complete", self.query(task="job"))
         db.policy.depart(self.s, "W", "lost")
@@ -236,11 +237,18 @@ class Guide(unittest.TestCase):
                         instance="new", recovery=rec)
         for key in ("pid", "cid"):
             (self.priv / key).write_text(str(self.row[key]))
+        proof = dict(verified=True, sessionId=rec["sessionId"], version="1.2.3")
         with patch.object(cli.recovery, "evidence", return_value="exited"), \
-                patch.object(cli.recovery, "probe", return_value={}):
+                patch.object(cli.recovery, "docker", return_value=json.dumps(proof)) as docker:
             cli.recovery.authorize_resume(self.s, self.host, old, self.row)
+        self.assertEqual(docker.call_args.args[-2:], (rec["sessionId"], "history"))
+        self.assertEqual(rec["historyVersion"], "1.2.3")
+        self.assertIs(rec["verified"], False)
+        self.assertNotIn("job", self.row)
+        self.assertIsNone(self.row["manager"])
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_R"):
             page = self.query()
+            self.assertNotIn(rec["sessionId"], page)
             self.assertIn("Worker", page)
             self.assertIn("无派单", page)
             self.assertNotIn("team complete", page)

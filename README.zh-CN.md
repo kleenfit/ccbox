@@ -1,6 +1,6 @@
 # ccbox 中文入门
 
-[English](README.md) · [离线起步](#离线起步) · [接入 Orca](#接入-orca) · [海港图鉴示例](#海港图鉴示例) · [宿主操作](docs/operations.md)
+[English](README.md) · [离线起步](#离线起步) · [更新客户端](#更新客户端) · [接入 Orca](#接入-orca) · [海港图鉴示例](#海港图鉴示例) · [宿主操作](docs/operations.md)
 
 ccbox 在 Mac 上用 Docker 运行编程智能体。从项目目录启动，按需指定智能体还可以读写哪些目录。默认镜像包含 Claude Code 和 Codex CLI，可选装 Antigravity 和 Cursor。
 
@@ -50,7 +50,7 @@ PROJECT="$(mktemp -d "$HOME/ccbox-demo.XXXXXXXX")" && (
 
 | 用途 | 平台与依赖 | 验证范围 |
 | --- | --- | --- |
-| 可移植检查 | POSIX、`/bin/bash`、Python 3.11+ | 语法和六组合成数据测试 |
+| 可移植检查 | POSIX、`/bin/bash`、Python 3.11+ | 语法和十三组合成数据测试 |
 | 宿主启动、安装与完整检查 | macOS、Bash 3.2+、Command Line Tools 中的 `/usr/bin/git` 和 `/usr/bin/python3` 3.9+、维护用 Python 3.11+、sandbox-exec、lsof、mount | 本机账号、Git 工作树、模拟客户端与桥、本地回环测试 |
 | 真实客户端 | Apple 芯片 Mac、Docker Desktop 的 Linux 容器、BuildKit、可挂载的项目目录 | 真实使用还需相应厂商账号 |
 | 可选团队功能 | 兼容的本地 Orca CLI、交互终端和原生编排 | 仅本地接入，不透传控制套接字 |
@@ -68,7 +68,7 @@ export CCBOX="$(pwd -P)/ccbox" CCBOX_ORCA=0 CCBOX_IMAGE=ccbox:local-review
 docker image inspect "$CCBOX_IMAGE" --format '{{.Id}} {{index .Config.Labels "ccbox.agents"}}'
 ```
 
-检查标签为 `claude codex`，另行记下完整镜像 ID。在同一终端用 `REVIEWED_IMAGE='sha256:…'` 赋值，把省略号换成已核实的全部 64 位十六进制数字。下面先比对标签再按 ID 预演。没有预演输出，或镜像、目录、挂载和资源限制不符合预期时，请停止。
+检查标签为 `claude codex`，另行记下完整镜像 ID。在同一终端将独立核实的 ID 复制到变量 `REVIEWED_IMAGE`，保留 `sha256:` 前缀和全部 64 位小写十六进制数字。下面先比对标签再按 ID 预演。没有预演输出，或镜像、目录、挂载和资源限制不符合预期时，请停止。
 
 ```sh
 export CCBOX_IMAGE="${REVIEWED_IMAGE:?set the verified full image ID}" &&
@@ -128,6 +128,28 @@ CCBOX_DRYRUN=1 "$CCBOX" --isolated --agent codex -- --help
 
 Claude 新配置采用 `remoteControlAtStartup: false`。普通启动和原生派工不主动开启远控。旧配置原样保留，包含此前主动开启自动连接的设置。按客户端及账号能力可手动使用 `/rc`、`/remote-control`、明确执行 `"$CCBOX" serve --isolated --agent claude`，也可自行开启自动连接。远控允许从别处操作项目。默认审批模式仍为 `bypassPermissions`。请分别核实[目录信任、挂载、审批范围与远控风险](docs/operations.md#claude-approval-and-remote-control)。
 
+## 更新客户端
+
+在宿主机暂停新启动和派工，新版客户端打开配置卷前先做好备份。即使日常启动已固定完整镜像 ID，管理镜像时仍用原标签。先核对本地清单，再打开 `ccbox update` 选择界面。
+
+```sh
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" image status --offline
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" update
+```
+
+可升级项默认全选。用 ↑/↓ 移动，空格切换勾选，A 全选或清空，Esc 取消。**按 Enter 会构建或复用已核验的候选镜像，并自动启用整批更新。** 有回退记录时可按 R 确认回退。
+
+也可以直接选用下面一条命令。每次都从当前镜像开始，按需分批更新。`--only` 用逗号列出要更新的客户端，`--all` 只更新已安装的客户端。
+
+```sh
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" image build --only claude,codex
+CCBOX_IMAGE=ccbox:local-review "$CCBOX" image build --all
+```
+
+交互构建通过核验后自动启用。想先试用就加 `--candidate-only`。重定向标准输入或输出也只保存候选。沿用同一标签前缀，用 `image try --agent codex` 在临时卷试用，`image use` 选择并启用候选，`image rollback` 整批回退。无需手输摘要。
+
+**每次切换或回退后**，核实目标镜像的完整 ID 并与标签比对，分别更新 `REVIEWED_IMAGE`、启动用的环境变量和各个固定 ID 的 Orca 启动脚本。已有容器仍用原镜像和原卷，回退不会还原卷数据。当前版本的交互启动、已核实的原生派工和独立派工均无需逐卷确认，也不会生成确认凭据。后台服务、非交互启动、受管恢复和卷核验见[更新指南](docs/image-updates.md)。
+
 ## 接入 Orca
 
 1. **在 Mac 上**确认本地 Orca 支持交互终端和原生编排。核实实际环境里的 `command -v orca` 和 `command -v docker`。按[逐客户端配置](docs/operations.md#select-the-same-image-in-orca)给启动脚本设置 `CCBOX_ORCA=1` 和同一镜像 ID，分别配置 `--agent claude --`、`--agent codex --` 等参数。桌面应用可能不继承终端变量。
@@ -147,6 +169,8 @@ Claude 新配置采用 `remoteControlAtStartup: false`。普通启动和原生�
 编号命令请用 `ccbox lead </dev/null` 重定向清单里的编号，不能套用交互树编号。无编号 `ccbox lead --off` 也会撤销受管 shell 的管理职级。若提示撤权未完成，用 `ccbox lead list` 逐项复核。
 
 请在目标 Orca 工作树打开终端。允许进入树内普通子目录。启用桥时，若用 `cd` 跨到其他检出，启动或恢复会在 Docker 启动前被拒绝。受管 Claude 恢复优先用 `ccbox --resume <UUID>`。交互选择器和 `--continue` 无法提前确定目标 ID，请先核对原终端。
+
+主管失联后，若原生员工已交付且 Orca 已自动释放资源，Owner 可在宿主机[按员工 SID 复核](docs/team.md#missing-receipts)。核实后只登记该员工的退出与释放结果，不自动停单或转管。
 
 ## 海港图鉴示例
 

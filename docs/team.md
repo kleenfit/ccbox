@@ -71,6 +71,25 @@ A native worker reads `orca orchestration brief --dispatch "$DISPATCH" --json`, 
 
 After acceptance and settlement of descendants, release retained staff from leaves upward using `orca orchestration worker-release --dispatch "$DISPATCH" --json`. Verify the original terminal and full container identity, task and review status, then recheck the worktree. A later leader may dispatch a different client to the same verified tree. Terminals, listeners, container exits and workspace activity are separate facts.
 
+## Images and dispatch
+
+After an [image update or rollback](image-updates.md), verify each launcher’s full ID and profile mode. Existing managers and workers keep their original containers. Check a new manager and child before assigning work. For an affected client on the active image, verified native dispatch and independent `orca team start` check the existing volume identity without requiring per-volume confirmation. Neither grants permission for unattended use or recovery.
+
+Native preflight defaults to the coordinator’s image and profile mode. If the worker differs, or its registration went stale, [verify and register the actual launcher](image-updates.md#confirm-only-when-needed). Independent starts use their own ticket. For an affected isolated client, create the target tree first, prepare its profile in that physical directory and dispatch to the verified tree. A new child whose path is still unknown cannot use the manager’s profile as proof.
+
 ## Missing receipts
 
-Preserve the exact request and original identities. Do not reissue an uncertain action. Inside the container use `orca team guide recovery`. The owner can inspect `ccbox lead closeout "$SID"` on the host. After checking the evidence, `ccbox lead stop-check "$MANAGER_SID"` reconciles a pending stop or release request. `ccbox lead release-check "$WORKER_SID"` checks an observed automatic release. Neither recreates the original receipt. Stopped and released are distinct. Unknown ownership, changed consumers, unresolved reviews and manual retention require owner review. Mailbox transfer does not transfer approval authority. Do not infer that a workspace is inactive from process exit.
+Preserve the original identities and request. Do not reissue an uncertain action. Inside the container use `orca team guide recovery`. On the host, the owner can inspect `ccbox lead closeout "$WORKER_SID"`. If a stop or release request is pending, use `ccbox lead stop-check "$MANAGER_SID"` to reconcile that request. A stop alone does not prove release.
+
+### Automatic release after manager loss
+
+When there was **no stop or release request**, a native worker may already have delivered successfully and Orca may already have released its resource. The host owner can verify this even if the original manager was lost. Inspect the worker first, then use its full SID for the check.
+
+```sh
+"$CCBOX" lead closeout "$WORKER_SID"
+"$CCBOX" lead release-check "$WORKER_SID"
+```
+
+The lost-manager case requires the original top-level manager and direct worker to be recorded as lost, in either order. Two observations must agree on the original appointment, departure events, runtime, worktree, Run, latest dispatch, successful worker report, review outcome and released resource. The Run must retain its original reader and generation or have detached once with no successor. Both bridges must be gone, both original terminals exited and both full container IDs absent on the original engine.
+
+Keep the records for owner review if there is a transfer, continuation, retained terminal, descendant, unresolved action or conflicting evidence. Success records only that worker’s closeout with `receiptConfirmed=false`. It sends no stop or release, accepts no work, transfers no mailbox and never reassigns staff. Check siblings separately. Verify workspace activity independently before reuse.

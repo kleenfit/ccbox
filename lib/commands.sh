@@ -1,5 +1,40 @@
 # shellcheck shell=bash
 # ---- 子命令
+cmd_image() {
+  local module
+  for module in image.py image_sources.py image_probe.py image_layers.py image_ui.py; do
+    [ -f "$CCBOX_DIR/lib/$module" ] && [ ! -L "$CCBOX_DIR/lib/$module" ] || die "镜像管理模块异常"
+  done
+  /usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/lib/image.py" "$@"
+}
+
+# Check reviewed tags and full IDs before unattended launches.
+check_image_volume() {
+  local pinned
+  local native_options=()
+  if [ "${1:-}" = run ] && [ -n "${ORCA_TERMINAL_HANDLE:-}" ] && [ -z "${CCBOX_TEAM_BOOT:-}" ]; then
+    native_options+=(--native)
+    # The helper's stdout is captured, so use the launcher's original TTY pair.
+    if [ "$TTY" = -it ]; then
+      local CCBOX_ORCA_BIN
+      CCBOX_ORCA_BIN="$(command -v orca 2>/dev/null || true)"
+      case "$CCBOX_ORCA_BIN" in /*) ;; *) die "找不到 Orca，无法核对终端派发归属" ;; esac
+      export CCBOX_ORCA_BIN
+      native_options+=(--orca-tty)
+    fi
+  fi
+  [ -z "$DRYRUN" ] || return 0
+  if [ -e "$HOME/.config/ccbox/image" ] || [ -L "$HOME/.config/ccbox/image" ]; then
+    pinned="$(cmd_image check-volume "$AGENT" "$HOME_VOL" "${native_options[@]}")" || die "未能确认镜像和配置卷"
+    if [[ "$pinned" == foreground:sha256:* ]]; then
+      orca_foreground=1
+      pinned="${pinned#foreground:}"
+    fi
+    [ "$pinned" = "$IMAGE" ] || [[ "$pinned" =~ ^sha256:[a-f0-9]{64}$ ]] || die "镜像编号无效"
+    IMAGE="$pinned"
+  fi
+}
+
 cmd_build() {
   # 可选安装器只接收明确提供的摘要，禁止从宿主环境隐式取值。
   local item pending="" value
@@ -20,9 +55,28 @@ cmd_build() {
           die "${value%%=*} 需要显式提供独立核验的 64 位小写十六进制摘要，不安装此客户端时请省略该参数" ;;
     esac
   done
+  # Reject extra output destinations, including combined short options, before Docker runs.
+  local staging arg
+  for arg in "${PASS[@]}"; do
+    case "$arg" in
+      --tag|--tag=*|--output|--output=*|--push|--push=*)
+        die "完整构建只允许一个本地目标，请用 CCBOX_IMAGE 设置空闲标签" ;;
+      --*|-q|-f*|-m*|-c*) ;;
+      -?*) die "请用单独的长选项，完整构建不接受组合短参数或额外标签" ;;
+    esac
+  done
   need_docker
+  if [ -n "$DRYRUN" ]; then
+    staging="$IMAGE"
+  else
+    staging="$(cmd_image new-tag)" || die "无法核实引擎和空闲标签，未开始构建"
+    [[ "$staging" =~ ^ccbox:initial-[0-9a-f]{24}$ ]] || die "临时构建标签无效"
+  fi
   say "构建镜像 ${IMAGE}。第一次要下载不少东西，大概十来分钟……"
-  docker_ build --pull -t "$IMAGE" --build-arg "CC_CACHEBUST=$(date +%Y%m%d%H%M%S)" "${PASS[@]}" "$CCBOX_DIR"
+  docker_ build --pull -t "$staging" --build-arg "CC_CACHEBUST=$(date +%Y%m%d%H%M%S)" "${PASS[@]}" "$CCBOX_DIR"
+  if [ -z "$DRYRUN" ]; then
+    cmd_image publish-initial "$staging" || die "未能确认目标标签，请核对 ${IMAGE} 和临时标签 ${staging}"
+  fi
   ensure_network
   say "构建完成。默认包含 Claude Code 和 Codex。agy、Cursor 仅在传入相应安装器的已审核摘要时加入。"
   say "先核对 ccbox.agents 标签，在空项目里用 --isolated 和 -- --version 检查，再按需登录。"
@@ -71,15 +125,18 @@ cmd_login() {
 
 # 前台 Agent 和调试 shell 共用同一个容器准备流程。
 cmd_interactive() {
-  local mode="$1" binary="$2"
+  local mode="$1" binary="$2" orca_foreground=""
   local launch_prefix=()
   set_project
   if [ -n "${ORCA_TERMINAL_HANDLE:-}" ]; then session_check_workspace "$mode"; fi
   project_mounts
   need_docker
   ensure_ready
-  base_args "$mode"
   tty_flag
+  if [ "$mode" = run ] && { [ "$TTY" != -it ] || [ -n "${ORCA_TERMINAL_HANDLE:-}${CCBOX_TEAM_BOOT:-}" ] || [ "${CCBOX_ORCA:-}" = 1 ]; }; then
+    check_image_volume run
+  fi
+  base_args "$mode"
   if [ "$mode" = run ] && [ "$AGENT" = codex ] && [ "$TTY" = -it ]; then
     if [ -z "$CODEX_ISOLATION" ]; then
       CODEX_ISOLATION="$(/usr/bin/python3 -ISB -X utf8 "$CCBOX_DIR/orca/lib/org_cli.py" isolation)" ||
@@ -121,6 +178,7 @@ cmd_serve() {
   if [ -z "$DRYRUN" ] && docker container inspect "$SERVE_NAME" >/dev/null 2>&1; then
     die "这个项目的后台服务已经在了（${SERVE_NAME}）。看状态用 ccbox logs；要重开先 ccbox stop"
   fi
+  check_image_volume
   base_args serve
   # 先停在前台：第一次可能要回答「信任这个目录」「Enable Remote Control」。
   # 看到连接信息后按 Ctrl-] 两次，容器转到后台继续跑；之后随 Docker Desktop 自动恢复。
@@ -201,24 +259,27 @@ cmd_uninstall() {
     say "dry-run：未查询或删除任何资源。实际执行时另行询问是否删除卷。"
     return 0
   fi
-  echo "将删除：所有 ccbox 容器、镜像 ${IMAGE}、网络 ${NETWORK}。"
+  echo "确认无容器及恢复依赖后，移除镜像引用 ${IMAGE} 和网络 ${NETWORK}。候选和回退标签保留。"
   printf '继续吗？[y/N] '
   read -r ans
   case "$ans" in y|Y) ;; *) echo "已取消"; return 0 ;; esac
+  cmd_image check-removal || die "引用检查未通过，未执行卸载"
   ids="$(docker ps -aq --filter label=ccbox=1)"
-  # shellcheck disable=SC2086  # 故意按空格拆开
-  if [ -n "$ids" ]; then docker rm -f $ids >/dev/null; fi
-  docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  [ -z "$ids" ] || die "容器清单已变化，未删除镜像"
+  docker image rm "$IMAGE" >/dev/null || die "镜像删除失败。请保留旧镜像、候选和回退标签，核对 image status"
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  echo "容器、镜像、网络已删除。"
+  echo "已删除指定镜像引用，候选和回退标签保留。"
   vols="$(docker volume ls -q --filter label=ccbox=1 | tr '\n' ' ')"
   if [ -n "$vols" ]; then
     echo "这些卷里存着登录信息、设置和会话记录：$vols"
     printf '也删掉吗？[y/N] '
     read -r ans
-    # shellcheck disable=SC2086  # 故意按空格拆开
     case "$ans" in
-      y|Y) docker volume rm $vols >/dev/null; echo "卷已删除。" ;;
+      y|Y)
+        cmd_image check-volumes || die "仍有恢复依赖或容器，未删除卷"
+        # shellcheck disable=SC2086  # 故意按空格拆开
+        docker volume rm $vols >/dev/null
+        echo "卷已删除。" ;;
       *) echo "卷保留。" ;;
     esac
   fi

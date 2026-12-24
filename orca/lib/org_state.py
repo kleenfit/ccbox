@@ -352,6 +352,10 @@ def record(s, row, actor):
 def join(priv, runtime, instance, tree, manual):
     row = identity(priv, runtime, instance, tree)
     require(row["pid"] == os.getppid() and row["term"] == os.environ["ORCA_TERMINAL_HANDLE"])
+    # A dispatch may have bound this terminal since the image check. A manual
+    # launch must never turn into a worker before the registration gate opens.
+    require(not (row["native"] and os.environ.get("CCBOX_ORCA_FOREGROUND")),
+            "手动启动后终端已绑定派发，未放行客户端")
     with locked() as s:
         requested = (Path(priv) / "lead").is_file()
         row["role"] = startup(s["defaults"], row["agent"], manual == "manual", requested, row["native"])

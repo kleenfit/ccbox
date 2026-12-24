@@ -214,6 +214,7 @@ class TestRecovery(unittest.TestCase):
         self.launch.assert_not_called()
 
     def test_inventory_keeps_identity_across_projects_and_same_directory(self):
+        self.docker.side_effect = lambda host, *args: IMAGE if args[0] == "image" else ""
         self.s["sessions"].update(another=session("another", PROJECT, SECOND),
                                   remote=session("remote", "/第二项目", SECOND, "claude"),
                                   closed=dict(session("closed"), status="closed"),
@@ -533,7 +534,8 @@ class TestRecovery(unittest.TestCase):
         mounts = [dict(Type="bind", Destination=dst, RW=rw)
                   for dst, rw in ((config, False), (PROJECT, True), ("/usr/local/bin/orca", False))]
         self.rec.update(gitConfigIdentity=[5, 55], mountIdentity=recovery.mount_identity(mounts))
-        self.docker.side_effect = [json.dumps(mounts), "{}", json.dumps(dict(verified=True, sessionId=FIRST))]
+        self.docker.side_effect = [json.dumps(mounts), "{}",
+                                   json.dumps(dict(verified=True, sessionId=FIRST, version="1.2.3"))]
         return tree, mounts
 
     def test_reconnect_checks_original_tree_ro_overlays_and_writer(self):
@@ -580,6 +582,7 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(op["state"], "retired")
         self.assertNotIn("claim", self.rec)
         recovery.match_runtime.assert_called_once_with(org_cli.Local.return_value, self.old)
+        self.docker.side_effect = ["", IMAGE]
         self.assertEqual(recovery.decide(self.s, self.old)[0], "resume")
         with self.assertRaises(Refused):
             org_cli.resolve(self.s, key)

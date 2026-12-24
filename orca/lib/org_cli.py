@@ -401,6 +401,20 @@ def gate(s, r, args):
             require(not r.get("modelStarting"),model_start.WAIT)
             retry = org_mail.option(args,"--retry-of")
             require(not retry or retry not in r.get("modelRetries",{}),"已为原派发发起过重试，请核对原请求")
+            require(r["role"] != "worker" and not r.get("launchPeers"), "未核实派工权限或原请求")
+            from worktree_dispatch import image_preflight
+            agent = org_mail.option(args, "--agent")
+            target = org_mail.option(args, "--worktree")
+            if target == "current" or (target is None and not retry):
+                image_preflight(agent, host.project, native=True)
+            elif target == "new-child":
+                image_preflight(agent, native=True)
+            elif not os.environ.get("CCBOX_TEAM_ISOLATED"):
+                # A shared target can be checked early. An isolated target
+                # needs the resolved path below, never a caller-supplied path.
+                image_preflight(agent, native=True, defer_unknown=True)
+            # Resolve an implicit retry below and a precise selector under the
+            # repository lock in worktree_dispatch. Never trust a supplied path.
         org_mail.begin(s, r, host, args)
         def flag(name):
             require(args.count(name) <= 1, "参数不能重复")
@@ -461,7 +475,6 @@ def gate(s, r, args):
                     in org_review.tasks(host,r,r["reader"]["id"]), "任务不属于当前 Run")
         org_review.guard(s,r,host,args)
         if sub == "worker-start" and "--help" not in args:
-            require(r["role"] != "worker" and not r.get("launchPeers"), "未核实派工权限或原请求")
             requested = flag("--worktree")
             if requested in (None, "current"):
                 # An implicit retry can target a previous child. Never probe a
@@ -473,6 +486,8 @@ def gate(s, r, args):
                     require(key.startswith(host.repo + "::"))
                     tree = host.call("worktree", "show", "--worktree", "id:" + key)["worktree"]
                     require(tree["id"] == key and Host.validate(host, tree) == "manageable")
+                if retry and requested is None:
+                    image_preflight(agent, tree["path"], native=True)
                 tabs = terminal_scope.inventory(host, tree, "start")
                 terminal_scope.prepare(s, r, host, tree, tabs, current=tree["id"] == r["tree"],
                                        retry=bool(retry))

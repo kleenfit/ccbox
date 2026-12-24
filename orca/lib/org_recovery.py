@@ -26,11 +26,54 @@ EFFORT = choices.LEVELS["codex"]
 # own ID while the client is starting, never a selector or an old session.
 RESUME_WINDOW = 30
 ERRORS = (OSError, Refused, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError)
+VERSION = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:[-+][0-9A-Za-z.-]{1,32})?")
+IMAGE_HELP = "请核对原镜像和配置卷，确认兼容后仅为本次恢复指定原镜像"
 
 
 def native_id(value):
     return isinstance(value, str) and bool(re.fullmatch(
         r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", value))
+
+
+def valid_version(value):
+    return isinstance(value, str) and bool(VERSION.fullmatch(value))
+
+
+def client_version(agent, line):
+    value = line.strip()
+    if agent == "codex":
+        value = value.removeprefix("codex-cli ")
+    elif agent == "claude":
+        value = value.removesuffix(" (Claude Code)")
+    elif agent == "antigravity":
+        value = value.removeprefix("agy ").removeprefix("v")
+    elif agent == "cursor":
+        value = value.removeprefix("cursor-agent ").removeprefix("v")
+    return value if valid_version(value) else None
+
+
+def image_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", value))
+
+
+def recovery_command(row, isolation=None):
+    image, sid = row["recovery"].get("image"), row["id"]
+    if not image_id(image) or not isinstance(sid, str) or not re.fullmatch("[0-9a-f]{32}", sid):
+        return None
+    suffix = f" --codex-isolation {isolation}" if isolation in ("on", "off") else ""
+    return f"CCBOX_IMAGE={image} ccbox lead recover {sid}{suffix}"
+
+
+def image_problem(host, required):
+    """Read the same reference that the launch ticket inherits. Never retag or pull."""
+    try:
+        selected = docker(host, "image", "inspect", "-f", "{{.Id}}", "--",
+                          os.environ.get("CCBOX_IMAGE") or "ccbox:latest")
+    except ERRORS:
+        return "镜像未核实"
+    if not image_id(required) or not image_id(selected):
+        return "镜像未核实"
+    return "镜像不符" if selected != required else None
 
 
 def metadata(agent, volume, separate, isolation, ro, rw, args, *, origin=None):
@@ -154,7 +197,7 @@ def container(host, row, name):
     fields, image, started, mounts = docker(host, "container","inspect","-f",fmt,row["cid"]).splitlines()
     require(fields=="|".join([row["cid"],"true","true","true","1",row["term"],"run",
                               row["project"],LABELS[row["agent"]]]), "容器标签或状态不符")
-    require(re.fullmatch(r"sha256:[a-f0-9]{64}",image) and started)
+    require(image_id(image) and started)
     mounts = decode(mounts.encode())
     volumes = [(m["Name"],m["Destination"]) for m in mounts if m["Type"]=="volume"]
     require(volumes==[(name, "/home/dev/"+HOME[row["agent"]])], "配置卷不符")
@@ -173,7 +216,25 @@ def capture(row, host, launch):
         rec["unconfirmed"] = True
 
 
-def probe(host, row, expected, mode):
+def live_versions(row, result, current):
+    # --version comes from the fixed client entry in this container. The
+    # transcript proves its own creation version, never the running version.
+    rec = row["recovery"]
+    created = result.get("version")
+    require(valid_version(current) and valid_version(created), "缺少客户端或历史版本")
+    if row["agent"] == "claude":
+        require(result.get("clientVersion", created) == current, "Claude 租约版本不匹配")
+    if (rec.get("selection") or {}).get("control") == "session":
+        # Private Codex control is admitted only on a fresh session. Its
+        # app-server proof still compares the original thread's cliVersion.
+        require(created == current, "专属客户端身份已变")
+    if "historyVersion" in rec or rec.get("verified"):
+        require(rec.get("historyVersion", rec.get("version")) == created
+                and (not rec.get("version") or rec["version"] == current), "历史客户端版本不匹配")
+    return dict(result, version=current, historyVersion=created)
+
+
+def probe(host, row, expected, mode, *, current=None):
     from session_probe import PROBE
     if mode=="live" and row["agent"] in ("codex","claude") and (row.get("native") or row.get("job")
             or ((row.get("recovery") or {}).get("selection") or {}).get("control") == "session"):
@@ -183,6 +244,8 @@ def probe(host, row, expected, mode):
     result = decode(out.encode())
     require(result["verified"] is True and native_id(result["sessionId"])
             and (not expected or result["sessionId"]==expected), "未证实原生会话、目录或写锁")
+    if mode in ("live", "continuation"):
+        return live_versions(row, result, current if current is not None else row["recovery"].get("version"))
     return result
 
 
@@ -202,6 +265,14 @@ def update(sid, cid, **changes):
         require(row["cid"]==cid)
         rec = row["recovery"]
         controlled = (rec.get("selection") or {}).get("control") == "session"
+        if "historyVersion" in rec:
+            require(changes.get("historyVersion", rec["historyVersion"]) == rec["historyVersion"]
+                    and (not rec.get("version") or changes.get("version", rec["version"]) == rec["version"]),
+                    "历史客户端版本不匹配")
+        if rec.get("resumedFrom") and "version" in changes:
+            previous = s["sessions"][rec["resumedFrom"]]["recovery"]
+            require(previous.get("resumedBy") == sid and changes["version"] == previous["version"],
+                    "恢复客户端版本不匹配")
         if changes.get("verified") and (controlled or row.get("native") or row.get("job")):
             # A second observation must not replace the original process, policy or model.
             for name in ("sessionId","version","process","writer","channel","isolated"):
@@ -241,15 +312,15 @@ def watch(sid):
         try:
             line = docker(host,"exec","-u","dev","-w","/home/dev",cid,
                           "/usr/local/bin/"+CLIENT[row["agent"]],"--version")
-            match = re.fullmatch(r"(?:codex-cli )?(\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?)(?: \(Claude Code\))?",line.strip())
-            if match:
-                version = match[1]
-                update(sid,cid,version=version)
+            measured = client_version(row["agent"], line)
+            if measured:
+                update(sid,cid,version=measured)
+                version = measured
         except ERRORS:
             pass
         # Even custom launchers and native Dispatches benefit from identification.
         # The eligibility checks below still prohibit replaying their options.
-        if row["agent"] in ("codex","claude"):
+        if version and row["agent"] in ("codex","claude"):
             # Never silently retarget after /new, /resume or /clear. If the
             # proof changes, suspend eligibility until the same writer returns.
             delay = 1
@@ -259,16 +330,16 @@ def watch(sid):
             while wait.poll() is None:
                 try:
                     host.deadline = time.monotonic()+10
-                    proof = probe(host,row,expected,"live")
-                    v = proof.get("version") or version
-                    require(v and (not version or version==v) and re.fullmatch(r"[0-9a-zA-Z.+-]{1,64}",v))
+                    proof = probe(host,row,expected,"live",current=version)
                     expected = proof["sessionId"]
                     if not verified or (not rec.get("initialTurn") and proof.get("turn")):
-                        update(sid,cid,sessionId=expected,version=v,verified=True,
+                        update(sid,cid,sessionId=expected,version=version,verified=True,
+                               historyVersion=proof["historyVersion"],
                                process=proof.get("process"), writer=proof.get("writer"),
                                initialTurn=proof.get("turn"), initialObserved=proof.get("observed"),
                                channel=proof.get("channel"),
                                isolated=proof.get("isolated") is True if row["agent"]=="codex" else None)
+                        rec["historyVersion"] = proof["historyVersion"]
                     if proof.get("turn"):
                         rec.setdefault("initialTurn",proof["turn"])
                     verified = True
@@ -440,7 +511,14 @@ def conflicts(s, row):
                 "工作树有未决启动，先核实原回执")
 
 
-def decide(s, row):
+def check_resume_profile(row, project):
+    from worktree_dispatch import image_preflight
+    rec = row["recovery"]
+    require(image_preflight(row["agent"], project if rec["separate"] else None,
+                            reference=rec["image"]) == rec["image"], "恢复镜像未核实")
+
+
+def decide(s, row, *, defer_image=False):
     rec = row.get("recovery",{})
     def blocked(status, reason):
         return "blocked",status,reason
@@ -491,24 +569,41 @@ def decide(s, row):
         return blocked("选型未核实","保留原回执。未确认变更后的轮次，请核实或按原树交接")
     if rec.get("custom") or rec.get("tierOverride"):
         return blocked("需人工核实","特殊参数或自定义配置不能自动重建")
-    if not rec.get("verified") or not native_id(rec.get("sessionId")) or not rec.get("version"):
+    if (rec.get("verified") is not True or not native_id(rec.get("sessionId"))
+            or not valid_version(rec.get("version"))
+            or not valid_version(rec.get("historyVersion", rec.get("version")))):
         return blocked("缺少证据","未核实原生会话 ID 或版本，不能按目录猜测")
+    if not image_id(rec.get("image")):
+        return blocked("镜像未核实", IMAGE_HELP)
     conflicts(s,row)
     require(not docker(host,"ps","-q","--filter","label=ccbox.project="+row["project"]),
             "工作树已被其他容器占用")
+    if not defer_image:
+        problem = image_problem(host, rec["image"])
+        if problem:
+            return blocked(problem, IMAGE_HELP)
+        try:
+            check_resume_profile(row, row["project"])
+        except Refused as exc:
+            return blocked("待核实", str(exc))
     return "resume","异常退出","按原 ID 新开 Worker，重新核实历史和写锁，不继承任命、任务或审批豁免"
 
 
 def describe(s,row):
     rec = row.get("recovery",{})
+    command = None
     try:
         action,status,reason = decide(s,row)
+        if action == "resume" or reason == IMAGE_HELP:
+            command = recovery_command(row)
     except ERRORS as e:
         action,status = "blocked","待核实"
         reason = str(e) if isinstance(e, Refused) else "无法核实原始实例"
     return dict(id=row["id"], agent=row["agent"], project=row["project"], role=row["role"],
                 status=status, reason=reason, action=action, sessionId=rec.get("sessionId"),
                 source=rec.get("source"), version=rec.get("version"), volume=rec.get("volume"),
+                historyVersion=rec.get("historyVersion"), recoveryCommand=command,
+                image=rec.get("image") if image_id(rec.get("image")) else None,
                 manager=rec.get("previousManager",row.get("manager")), native=row.get("custody"),
                 worktree=row.get("worktree"), branch=row.get("branch"), terminal=row.get("term"),
                 exitCode=rec.get("exitCode"), resumedBy=rec.get("resumedBy"), handedTo=rec.get("handedTo"),
@@ -570,7 +665,9 @@ def handoff(s, previous, target):
 def authorize_resume(s, place, old, new):
     from org_state import record
     rec, now = old["recovery"], new["recovery"]
-    require(old["status"]=="lost" and rec["claim"] and not rec.get("resumedBy"))
+    require(old["status"]=="lost" and rec["claim"] and not rec.get("resumedBy")
+            and rec.get("verified") is True and native_id(rec.get("sessionId"))
+            and image_id(rec.get("image")) and valid_version(rec.get("version")))
     require(not new["native"] and not now.get("unconfirmed") and new["id"]!=old["id"]
             and new["cid"]!=old["cid"] and new["agent"]==old["agent"]
             and new["instance"]!=old["instance"] and new["term"]!=old["term"]
@@ -585,7 +682,11 @@ def authorize_resume(s, place, old, new):
     require(evidence(place,old)=="exited" and not place.native(old["term"]),
             "原会话已恢复或原生归属发生变化")
     proof = probe(place,new,rec["sessionId"],"history")
-    require(not proof.get("version") or proof["version"]==rec["version"],"历史客户端版本不匹配")
+    # Registrations written before historyVersion compared both versions.
+    # Never infer a different creation version for a legacy row on recovery.
+    created = rec.get("historyVersion", rec["version"])
+    require(valid_version(created) and proof.get("version") == created, "历史客户端版本不匹配")
+    now["historyVersion"] = created
     now["resumedFrom"] = old["id"]
     new["role"] = "worker"
     # No transfer of dispatch, manager, messages, capabilities or login choice.
@@ -609,7 +710,9 @@ def recover(s, sid, isolation=None):
     from org_spawn import Placement, launch
     row = s["sessions"][sid]
     require(row["id"]==sid)
-    action, status, reason = decide(s,row)
+    # Read-only recommendations inspect the reference in decide(). A real
+    # launch checks it under the worktree lock immediately before pinning it.
+    action, status, reason = decide(s,row,defer_image=True)
     require(action!="blocked",status+"，"+reason)
     rec = row["recovery"]
     require(isolation is None or (row["agent"]=="codex" and isolation in ("on","off")
@@ -630,10 +733,16 @@ def recover(s, sid, isolation=None):
                 "原工作树、分支或目录身份变化")
         require(evidence(place,row)=="exited" and not place.native(row["term"]),
                 "原生归属或原终端状态发生变化")
-        require(docker(place,"image","inspect","-f","{{.Id}}","--",
-                       os.environ.get("CCBOX_IMAGE") or "ccbox:latest")==rec["image"],
-                "恢复镜像与原记录不一致")
+        problem = image_problem(place, rec["image"])
+        if problem:
+            title = "恢复镜像与原记录不一致" if problem == "镜像不符" else "恢复镜像未核实"
+            command = recovery_command(row, isolation)
+            raise Refused(f"{title}。{IMAGE_HELP}。" + (command or rec["image"]))
         args = resume_args(row["agent"],rec)
+        check_resume_profile(row, tree["path"])
+        # The selected reference matched. Freeze only this launch ticket so a
+        # concurrent tag move cannot choose a different image before the gate.
+        place.env["CCBOX_IMAGE"] = rec["image"]
     except BaseException:
         os.close(place.lock)
         raise

@@ -354,6 +354,13 @@ def claude_lease(session, ver):
           and session.get("procStart") == str(before[-1]) and ver and session.get("version") == ver
           and type(session.get("startedAt")) is int)
 
+def confirm_lease(pid, session, ver):
+    claude_lease(session, ver)
+    with regular(root / "sessions" / (pid.name + ".json")) as stream:
+        again = read_record(stream)
+    claude_lease(again, ver)
+    check(all(again[k] == session[k] for k in ("pid", "startedAt", "sessionId", "cwd")))
+
 def claude_turn(pid, session, stream, ver):
     # The CLI re-writes its per-PID lease. Bind Linux start ticks, launch
     # instant and the transcript inode, not the replaceable lease inode.
@@ -422,11 +429,7 @@ def claude(pid):
         if mode == "lease":
             # Admission needs no prompt, command line, history or RC status.
             ver = version(session.get("version"))
-            claude_lease(session, ver)
-            with regular(root / "sessions" / (pid.name + ".json")) as stream:
-                again = read_record(stream)
-            claude_lease(again, ver)
-            check(all(again[k] == session[k] for k in ("pid", "startedAt", "sessionId", "cwd")))
+            confirm_lease(pid, session, ver)
             return sid, ver, None
     else:
         sid = expected
@@ -445,8 +448,16 @@ def claude(pid):
             if "sessionId" in event and "cwd" in event:
                 check(event["sessionId"] == sid and event["cwd"] == project)
                 ver = version(event.get("version"))
-                if extended:
-                    claude_turn(pid, session, stream, ver)
+                # The first event survives upgrades. Bind the latest answer to
+                # the current lease, without attributing an older turn to it.
+                if pid is not None and (extended or "version" in session):
+                    current = version(session.get("version"))
+                    if extended:
+                        claude_turn(pid, session, stream, current)
+                    elif current != ver:
+                        confirm_lease(pid, session, current)
+                    if current != ver:
+                        result["clientVersion"] = current
                 return sid, ver, None
     raise ValueError()
 
@@ -477,7 +488,8 @@ try:
 except Exception:
     result = dict(sessionId=None, version=None, verified=False, isolated=None)
 if not result["verified"] or not extended:
-    result = {key:result[key] for key in ("sessionId","version","verified","isolated")}
+    result = {key:result[key] for key in ("sessionId","version","verified","isolated","clientVersion")
+              if key in result}
 """
 
 PROBE = EVIDENCE + "\nprint(json.dumps(result))\n"
